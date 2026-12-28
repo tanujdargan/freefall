@@ -869,7 +869,9 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+        // A cropped frame follows the app's windows, so the same pixel can be
+        // another place on screen: those keep the changed rectangle.
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.cropped ? nil : f.grid)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
