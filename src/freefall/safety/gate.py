@@ -2646,7 +2646,15 @@ class SafetyGate:
         # So does a button whose name does not say what it does (OK, Continue,
         # Sign up, or no name at all): what it finishes is in the task.
         decided = score if answers is not None else None
-        named = what and not is_focus_key(cmd) and not any(_finishes(e) for e in self._elements(cmd, targets))
+        # `open` names what it opens, Cmd+N only opens a window, and a line typed into a known field
+        # sends nothing by itself: the Return or the button after it does.
+        els = self._elements(cmd, targets)
+        new_window = cmd.verb == "press" and set(cmd.args["keys"]) in ({"cmd", "n"}, {"control", "n"})
+        named = (
+            (what or cmd.verb == "open" or new_window) and not is_focus_key(cmd) and not any(_finishes(e) for e in els)
+        )
+        if cmd.verb in TEXT_VERBS and els and all(text_field(e) for e in els) and plain_line(cmd.args["text"]):
+            action = f"Proposed action: {cmd.verb}{target}"
         answers = await self.fallback.decide([question], text=action if named else text)
         backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000

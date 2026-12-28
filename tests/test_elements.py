@@ -433,6 +433,12 @@ def test_a_word_in_the_task_does_not_make_field_steps_ask(monkeypatch):
     assert asked == [] and len(ran) == 5
 
 
+def test_opening_an_app_and_writing_a_risky_word_in_a_document_do_not_ask(monkeypatch):
+    script = 'open "TextEdit"\npress cmd+n\ntype #1 "Buy oat milk"\n'
+    assert _asked(monkeypatch, script, [FIELD], task="write a note: buy oat milk")[0] == []
+    assert len(_asked(monkeypatch, 'open "https://shop.test/buy"\n', [FIELD])[0]) == 1
+
+
 @pytest.mark.parametrize("line", ["press #5", "click 60 68"])
 def test_the_step_that_submits_still_asks(monkeypatch, line):
     asked, _ = _asked(monkeypatch, line + "\n", [FIELD, SUBMIT])
