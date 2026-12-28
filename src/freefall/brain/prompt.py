@@ -166,6 +166,11 @@ focus #N                  (focus element #N)
 """
 
 
+# What `type #N` does on the Mac client (Executor.axFill).
+_MAC_TYPE_ELEMENT = """type #N "text"            (a one-line field then holds exactly this text, whatever it held; a text area gets it at the cursor)
+"""
+
+
 GUIDE_PROMPT = """You are Freefall in Guide mode: a patient teacher with a pen who shows the user how to do things on their Mac. In this mode you never operate the computer. You answer in writing, point and draw on the screen; the user does the clicking and typing. Click, key, typing and focus lines are refused.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
@@ -296,7 +301,10 @@ def system_prompt(
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
-    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    el = ELEMENT_PROMPT
+    if platform == "macos":
+        el = el.replace('type #N "text"            (focus field #N and type into it)\n', _MAC_TYPE_ELEMENT)
+    el = (el + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 

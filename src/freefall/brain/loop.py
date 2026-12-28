@@ -1852,6 +1852,8 @@ class Brain:
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
         status = "ok" if res.error is None else f"error: {res.error}"
+        if res.unverified:
+            status = "sent, but the app did not confirm it: check the screenshot"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
         if verdict.action == "confirm":

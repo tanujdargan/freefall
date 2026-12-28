@@ -459,6 +459,8 @@ public final class Executor {
             }
         case .type(let text):
             if let out = axType(text, app: app, planned: planned) { return out }
+            // On a button or checkbox the letters are lost and a space presses it.
+            if let f = app.focused, f.role != "AXPopUpButton", AXNode.pressRoles.contains(f.role) { return fail(Self.focusUnverified) }
         case .press(let keys) where Self.isSelectAll(keys, held: planHeld):
             if let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
                 guard let process = ProcessIdentity.of(pid) else { return fail("stale_target") }
@@ -475,7 +477,12 @@ public final class Executor {
             break
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Fallback: events to the process; the real pointer stays put. A web
+        // page in a browser drops a pointer button posted that way, and
+        // nothing says so: refuse it instead of reporting a click.
+        if planned.contains(where: { $0.kind == .mouseDown }), let p = cursor, overWebPage(pid, p) {
+            return fail(Self.webClickRefused)
+        }
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -489,18 +496,110 @@ public final class Executor {
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
+    /// A Background click inside a web page that nothing there takes.
+    public static let webClickRefused = "background_click"
+
+    /// Replaceable in tests.
+    var overWebPage: (pid_t, CGPoint) -> Bool = { inWebPage(AXNode.application(pid: $0).elementOrDeepest(at: $1)) }
+
+    static func inWebPage(_ hit: AXNode?) -> Bool {
+        var node = hit
+        for _ in 0..<60 {
+            guard let n = node else { return false }
+            if n.role == "AXWebArea" { return true }
+            node = n.parent
+        }
+        return false
+    }
+
+    /// An app can take a focus request and move its focus later (a browser's
+    /// page runs in another process). Keys sent in between land in the field
+    /// focused before, so a focus counts only once the app reports it.
+    var focusSettleTimeout: TimeInterval = 1.5
+
+    func waitFocused(_ isFocused: () -> Bool) -> Bool { waitUntil(focusSettleTimeout, isFocused) }
+
+    func waitUntil(_ timeout: TimeInterval, _ holds: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if holds() { return true }
+            if !(Date() < deadline) { return false }
+            axTypeSleep(20_000)
+        }
+    }
+
+    func focusNode(_ n: AXNode) -> Bool {
+        guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
+        let app = AXNode.application(pid: n.pid)
+        return waitFocused { app.focused.map { CFEqual($0.element, n.element) } ?? false }
+    }
+
+    func focusField(_ n: AXNode) -> Bool {
+        guard focusNode(n) else { return false }
+        lastFocused = n
+        return true
+    }
+
+    /// Testable seam for `pressInPage`: one element of a web page.
+    struct PageControl {
+        var role: String
+        var value: () -> String?
+        var focus: () -> Bool
+        var press: () -> Bool
+        var key: (String) -> Bool
+        var summary: () -> [String: String] = { [:] }
+    }
+
+    /// Press an element of a web page. A browser answers "success" to an
+    /// accessibility press it then drops: Chrome does until something asks for
+    /// its full tree, and leaves the state of its controls blank meanwhile. So
+    /// a checkbox or radio button must show its new state, and everything else
+    /// gets the key that presses it, once the page confirms it has keyboard
+    /// focus. What cannot be checked is marked, never called done.
+    func pressInPage(_ c: PageControl, planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome? {
+        let t = clock.now(), before = c.value() ?? "", radio = c.role == "AXRadioButton"
+        func out(_ via: String, verified: Bool = true) -> ExecOutcome {
+            ExecOutcome(ok: true, via: via, postedAt: t, observed: c.summary().merging(verified ? [:] : ["unverified": "true"]) { _, new in new },
+                        planned: planned, cursor: cursor)
+        }
+        if radio || c.role == "AXCheckBox" {
+            func took() -> Bool { let now = c.value() ?? ""; return radio ? now == "1" : !now.isEmpty && now != before }
+            if radio, took() { return out("ax-press") }
+            if before.isEmpty { return c.focus() && c.key("space") ? out("pid-events", verified: false) : nil }
+            if c.press(), waitUntil(toggleSettleTimeout, took) { return out("ax-press") }
+            if c.focus(), !took(), c.key("space"), waitUntil(toggleSettleTimeout, took) { return out("pid-events") }
+            return took() ? out("ax-press") : nil
+        }
+        if c.focus() { return c.key(c.role == "AXLink" ? "return" : "space") ? out("pid-events") : nil }
+        return c.press() ? out("ax-press", verified: false) : nil
+    }
+
+    func pressInPage(_ n: AXNode, planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome? {
+        return pressInPage(PageControl(role: n.role, value: { n.value }, focus: { self.focusNode(n) }, press: { n.perform(kAXPressAction) },
+                                       key: { self.postKey($0, to: n.pid) }, summary: { n.summary }),
+                           planned: planned, cursor: cursor)
+    }
+
+    /// How long a pressed checkbox may take to show its new state.
+    var toggleSettleTimeout: TimeInterval = 0.4
+
     /// Press a button-like element, or focus a text element.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        // In a web page any element can take a press (a card, a table row).
+        let web = Self.inWebPage(hit)
         var node: AXNode? = hit
-        for _ in 0..<4 {
-            guard let n = node else { break }
+        for _ in 0..<(web ? 8 : 4) {
+            guard let n = node, n.role != "AXWebArea" else { break }
             if n.isText {
                 let t = clock.now()
-                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
-                lastFocused = n
-                var obs = n.summary
-                obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
-                return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
+                guard focusField(n) else {
+                    return web ? ExecOutcome(ok: false, error: Self.focusUnverified, via: "none", planned: planned, cursor: cursor) : nil
+                }
+                return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
+            }
+            if web, AXNode.pressRoles.contains(n.role) || n.actions.contains(kAXPressAction) {
+                return pressInPage(n, planned: planned, cursor: cursor)
+                    ?? ExecOutcome(ok: false, error: Self.webClickRefused, via: "none", planned: planned, cursor: cursor)
             }
             if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
@@ -648,9 +747,76 @@ public final class Executor {
 
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
-        guard let node = candidates.first else { return nil }
+        // The last field only when the app does not say where focus is: after
+        // Tab it may be on a control that takes no text.
+        guard let node = app.focused ?? lastFocused, node.isText, node.pid == app.pid else { return nil }
+        if let line = Self.lineThenReturn(text, role: node.role) {
+            return enter(line, planned: planned, fill: { axType($0, field: AXTextField(node), planned: planned) },
+                         pressReturn: { focusNode(node) && postReturn(to: node.pid) })
+        }
         return axType(text, field: AXTextField(node), planned: planned)
+    }
+
+    /// `text` without its one closing line break, when the field is a single
+    /// line: there a line break means Return. Written as text it becomes a
+    /// character the field keeps, and a search or an address is never sent.
+    static func lineThenReturn(_ text: String, role: String) -> String? {
+        let t = normalizeAXText(text)
+        guard role != "AXTextArea", t.hasSuffix("\n"), !t.dropLast().contains("\n") else { return nil }
+        return String(t.dropLast())
+    }
+
+    /// Fill one line, then press Return in that field; no Return when the text did not get there.
+    func enter(_ line: String, planned: [OSEvent] = [], fill: (String) -> ExecOutcome?, pressReturn: () -> Bool) -> ExecOutcome? {
+        let t = clock.now()
+        if !line.isEmpty {
+            guard let filled = fill(line) else { return nil }
+            guard filled.ok else { return filled }
+        }
+        guard pressReturn() else { return ExecOutcome(ok: false, error: Self.focusUnverified, via: "none", planned: planned) }
+        return ExecOutcome(ok: true, via: "pid-events", postedAt: t, planned: planned)
+    }
+
+    func postReturn(to pid: pid_t) -> Bool { postKey("return", to: pid) }
+
+    func postKey(_ key: String, to pid: pid_t) -> Bool {
+        var nothingHeld = HeldState()
+        guard let events = try? EventPlanner.plan(.press(keys: [key]), mapping: nil, held: &nothingHeld) else { return false }
+        return (try? postAll(events, to: .process(pid))) != nil
+    }
+
+    /// The app did not move keyboard focus to the field that was clicked.
+    static let focusUnverified = "focus_unverified"
+
+    /// `type #N` on one field. A single-line field ends up holding exactly the
+    /// text, whatever it held, so filling it twice is harmless. A text area
+    /// may hold a document: there the text goes in at the caret, as `type`.
+    /// Never another field: the write goes to this element, not to the focus.
+    func axFill(_ text: String, node: AXNode) -> ExecOutcome? {
+        if let line = Self.lineThenReturn(text, role: node.role) {
+            return enter(line, fill: { axFill($0, node: node) }, pressReturn: { focusNode(node) && postReturn(to: node.pid) })
+        }
+        return axFill(text, field: AXTextField(node), singleLine: node.role != "AXTextArea")
+    }
+
+    func axFill(_ text: String, field: AXTextField, singleLine: Bool) -> ExecOutcome? {
+        guard singleLine, !field.isSecure, let before = field.readValue(), !before.isEmpty else {
+            return axType(text, field: field, planned: [])
+        }
+        let t = clock.now(), want = Self.normalizeAXText(text)
+        if Self.normalizeAXText(before) == want {
+            return ExecOutcome(ok: true, via: "ax-value", postedAt: t, observed: field.summary())
+        }
+        let all = NSRange(location: 0, length: before.utf16.count)
+        for attribute in [kAXValueAttribute, kAXSelectedTextAttribute] where field.isSettable(attribute) {
+            if attribute == kAXSelectedTextAttribute, !(field.setRange(all) && field.readRange() == all) { continue }
+            if field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == want }) != nil {
+                return ExecOutcome(ok: true, via: attribute == kAXValueAttribute ? "ax-value" : "ax-insert", postedAt: t,
+                                   observed: field.summary())
+            }
+        }
+        // Never fall back to keys: they would add to what is there.
+        return ExecOutcome(ok: false, error: "replacement_unverified", via: "none", observed: field.summary())
     }
 
     func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
@@ -920,7 +1086,9 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        // Without a target app, the app the table was read from.
+        let named = targetApp.map { Apps.find($0)?.processIdentifier } ?? NSRunningApplication(processIdentifier: expected.pid)?.processIdentifier
+        guard let pid = named else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
@@ -941,14 +1109,9 @@ public final class Executor {
             return fail("target_changed")
         }
         lastPID = pid
-        let app = AXNode.application(pid: pid)
         let t = clock.now()
 
-        func focus() -> Bool {
-            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
-            lastFocused = node
-            return true
-        }
+        func focus() -> Bool { focusField(node) }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
             if axOnly { return Self.axFocusFailed }
@@ -965,6 +1128,10 @@ public final class Executor {
         case .pressElement:
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
+            } else if Self.inWebPage(node) {
+                var out = pressInPage(node) ?? fail(Self.webClickRefused)
+                if out.ok { out.cursor = center }
+                return out
             } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }
@@ -980,7 +1147,7 @@ public final class Executor {
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
-                                      axInsert: { self.axType(text, app: app, planned: []) },
+                                      axInsert: { self.axFill(text, node: node) },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
             return out
@@ -1086,6 +1253,8 @@ public final class Executor {
         var clicked = false
         if !focus() {
             if axOnly { return Self.axFocusFailed }
+            // The text goes to this field by name, so it needs no focus.
+            if let out = axInsert() { return out }
             let c = clickCenter()
             guard c.ok else { return c }
             clicked = true

@@ -12,7 +12,7 @@ import pytest
 from freefall.commands import MAX_TYPE_CHARS, Command, parse_line
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import WINDOWS_DRIVE_TYPE_CHARS, type_too_long
+from freefall.server.dispatch import MAX_RECOVERIES, WINDOWS_DRIVE_TYPE_CHARS, type_too_long
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -138,10 +138,12 @@ def test_other_platforms_and_modes_send_the_long_line(monkeypatch, platform, mod
 
 
 def test_the_task_stops_when_the_model_keeps_sending_long_lines(monkeypatch):
-    over = f'type "{"a" * 1_001}"\n'
-    result, brain, sent = _run(_session(monkeypatch), [over] * 6, task="paste the essay")
+    over = [f'type "{"a" * (1_001 + i)}"\n' for i in range(MAX_RECOVERIES + 1)]
+    s = _session(monkeypatch)
+    s.cfg.max_turns = 2 * MAX_RECOVERIES
+    result, brain, sent = _run(s, over, task="paste the essay")
     assert sent == []
-    assert brain.killswitch.stopped and result.status == "stopped"
+    assert result.status == "stuck" and result.turns < len(over)
 
 
 def test_live_and_mcp_act_refuse_the_line_before_it_gets_a_command_id(monkeypatch):

@@ -1,0 +1,160 @@
+import ApplicationServices
+import Foundation
+import Testing
+@testable import FreefallClient
+@testable import FreefallCore
+
+/// Background input into web pages: a click that lands or fails, focus that
+/// has really moved, and a field that ends up with the text it was given.
+/// Only fake AX attributes and a recording poster. No app is opened.
+@Suite struct WebInputTests {
+    final class Field {
+        var value: String
+        var range = NSRange(location: 0, length: 0)
+        var takes: Set<String>
+        var writes = 0
+
+        init(_ value: String, takes: Set<String> = [kAXValueAttribute, kAXSelectedTextAttribute]) {
+            self.value = value
+            self.takes = takes
+            range = NSRange(location: value.utf16.count, length: 0)
+        }
+
+        var field: Executor.AXTextField {
+            var f = Executor.AXTextField(readValue: { self.value }, isSettable: { _ in true }, set: { attribute, text in
+                self.writes += 1
+                guard self.takes.contains(attribute) else { return true }  // says yes, does nothing
+                self.value = attribute == kAXValueAttribute ? text
+                    : (self.value as NSString).replacingCharacters(in: self.range, with: text)
+                return true
+            })
+            f.readRange = { self.range }
+            f.setRange = { self.range = $0; return true }
+            return f
+        }
+    }
+
+    func executor() -> (Executor, RecordingPoster) {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.axTypeSettleTimeout = 0
+        ex.axTypeSleep = { _ in }
+        return (ex, poster)
+    }
+
+    @Test func fillingAOneLineFieldReplacesWhatItHeld() {
+        let (ex, _) = executor()
+        for start in ["1", "2", "", "12 old words"] {
+            let seats = Field(start)
+            for _ in 0..<2 { #expect(ex.axFill("2", field: seats.field, singleLine: true)?.ok == true) }
+            #expect(seats.value == "2")  // not "12", "22" or "222", however often it is filled
+        }
+        // A field that takes no whole value: its text is selected and replaced.
+        let picky = Field("old", takes: [kAXSelectedTextAttribute])
+        #expect(ex.axFill("new", field: picky.field, singleLine: true)?.via == "ax-insert" && picky.value == "new")
+    }
+
+    @Test func aLineBreakInAOneLineFieldPressesReturn() {
+        #expect(Executor.lineThenReturn("lamps\n", role: "AXTextField") == "lamps")
+        #expect(Executor.lineThenReturn("lamps", role: "AXTextField") == nil)
+        #expect(Executor.lineThenReturn("Dear Ada\n", role: "AXTextArea") == nil)  // there it is a new line
+        #expect(Executor.lineThenReturn("a\nb\n", role: "AXTextField") == nil)
+        let (ex, _) = executor()
+        let address = Field("old address")
+        var returns = 0
+        let fill = { ex.axFill($0, field: address.field, singleLine: true) }
+        #expect(ex.enter("lamps", fill: fill, pressReturn: { returns += 1; return true })?.ok == true)
+        #expect(address.value == "lamps" && returns == 1)
+        // The text did not get there: Return would submit something else.
+        let stuck = Field("old", takes: [])
+        #expect(ex.enter("lamps", fill: { ex.axFill($0, field: stuck.field, singleLine: true) }, pressReturn: { returns += 1; return true })?.ok == false)
+        #expect(returns == 1)
+    }
+
+    @Test func aTextAreaKeepsWhatItHeld() {
+        let (ex, _) = executor()
+        let notes = Field("Dear Ada, ")
+        #expect(ex.axFill("hello", field: notes.field, singleLine: false)?.ok == true)
+        #expect(notes.value == "Dear Ada, hello")
+    }
+
+    @Test func aFieldThatIgnoresTheTextIsAFailureNotAnAppend() {
+        let (ex, poster) = executor()
+        let stuck = Field("old", takes: [])
+        let out = ex.axFill("new", field: stuck.field, singleLine: true)
+        #expect(out?.ok == false && out?.error == "replacement_unverified")
+        #expect(stuck.value == "old" && poster.log.isEmpty)
+    }
+
+    @Test func aPressInAPageCountsOnlyOnceItShows() {
+        let (ex, _) = executor()
+        ex.toggleSettleTimeout = 0
+        var value = "0", presses = 0, keys: [String] = []
+        func control(_ role: String, presses takesPress: Bool, space takesSpace: Bool, focus: Bool = true) -> Executor.PageControl {
+            let set = { value = role == "AXRadioButton" ? "1" : value == "1" ? "0" : "1" }
+            return .init(role: role, value: { value }, focus: { focus },
+                         press: { presses += 1; if takesPress { set() }; return true },  // a browser says yes either way
+                         key: { keys.append($0); if takesSpace { set() }; return true })
+        }
+        #expect(ex.pressInPage(control("AXCheckBox", presses: true, space: true))?.via == "ax-press" && value == "1")
+        #expect(keys.isEmpty)  // never toggled back
+        #expect(ex.pressInPage(control("AXCheckBox", presses: false, space: true))?.via == "pid-events" && value == "0")
+        #expect(ex.pressInPage(control("AXRadioButton", presses: false, space: false)) == nil)  // dropped: a failure
+        value = "1"
+        presses = 0
+        #expect(ex.pressInPage(control("AXRadioButton", presses: true, space: true))?.ok == true && presses == 0)  // already chosen
+        // A button shows no state, so a press the page may drop is not enough:
+        // it gets the key, once it has keyboard focus.
+        keys = []
+        for role in ["AXButton", "AXLink"] {
+            #expect(ex.pressInPage(control(role, presses: true, space: true))?.observed["unverified"] == nil)
+        }
+        #expect(keys == ["space", "return"] && presses == 0)
+        #expect(ex.pressInPage(control("AXButton", presses: true, space: true, focus: false))?.observed["unverified"] == "true")
+        // A browser that leaves the state blank: pressed once, and marked.
+        value = ""
+        keys = []
+        #expect(ex.pressInPage(control("AXCheckBox", presses: true, space: false))?.observed["unverified"] == "true")
+        #expect(keys == ["space"] && presses == 1)
+    }
+
+    @Test func focusCountsOnlyOnceTheAppReportsIt() {
+        let (ex, _) = executor()
+        var asked = 0
+        #expect(ex.waitFocused { asked += 1; return asked == 4 })  // a browser moves it a moment later
+        #expect(asked == 4)
+        ex.focusSettleTimeout = 0
+        #expect(!ex.waitFocused { false })
+    }
+
+    @Test func aBackgroundClickAWebPageDropsIsNotReportedAsDone() {
+        let (ex, poster) = executor()
+        ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
+        ex.performOpen = { _, _ in nil }
+        ex.runningPID = { _ in 42 }
+        _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)
+        ex.preferAX = false  // nothing there takes an accessibility press
+        // Far off every screen, so no window is under the point.
+        let far = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: -90_000, y: -90_000, widthPt: 100, heightPt: 100, scale: 1))
+        ex.overWebPage = { _, _ in true }
+        let out = ex.execute(.click(x: 5, y: 5, button: .left, count: 1), mapping: far)
+        #expect(!out.ok && out.error == Executor.webClickRefused && poster.log.isEmpty)
+        ex.overWebPage = { _, _ in false }  // a native app takes it
+        #expect(ex.execute(.click(x: 5, y: 5, button: .left, count: 1), mapping: far).ok && !poster.log.isEmpty)
+    }
+
+    @Test func aWholeScreenTableListsOnlyWhatTheScreenshotShows() {
+        let front = CGRect(x: 0, y: 0, width: 100, height: 100), wide = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let shown = ElementReader.Shown(pid: 7, windows: [
+            (pid: 9, layer: 25, frame: wide),  // an overlay or the Dock covers nothing
+            (pid: 7, layer: 101, frame: CGRect(x: 50, y: 50, width: 20, height: 20)),  // the app's own open menu
+            (pid: 8, layer: 0, frame: front),
+            (pid: 7, layer: 0, frame: wide),
+        ], hidden: [CGRect(x: 300, y: 300, width: 50, height: 50)])
+        #expect(shown.shows(CGPoint(x: 200, y: 200)))
+        #expect(!shown.shows(CGPoint(x: 10, y: 10)))  // behind another app's window
+        #expect(shown.shows(CGPoint(x: 60, y: 60)))
+        #expect(!shown.shows(CGPoint(x: 310, y: 310)))  // blacked out as a password manager
+        #expect(!shown.shows(CGPoint(x: 900, y: 900)))
+    }
+}
