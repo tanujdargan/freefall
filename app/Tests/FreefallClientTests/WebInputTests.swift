@@ -157,4 +157,18 @@ import Testing
         #expect(!shown.shows(CGPoint(x: 310, y: 310)))  // blacked out as a password manager
         #expect(!shown.shows(CGPoint(x: 900, y: 900)))
     }
+
+    @Test func aNewTaskLeavesTheLastAppOnlyWhenTheUserChangedApps() {
+        let (ex, _) = executor()
+        ex.runningPID = { _ in 4242 }
+        ex.performOpen = { _, _ in nil }
+        ex.resolveOpen = { .app(path: "/Applications/\($0).app") }
+        ex.frontmostPID = { 11 }
+        #expect(ex.open("Calculator").ok && ex.worksBehind)
+        ex.startTask()
+        #expect(ex.actingPID == 4242)  // "now add two": still there, behind the same window
+        ex.frontmostPID = { 12 }
+        ex.startTask()
+        #expect(ex.lastPID == nil && !ex.worksBehind)
+    }
 }

@@ -68,7 +68,8 @@ public final class Executor {
     /// Our own pid, never targeted.
     let ownPID = ProcessInfo.processInfo.processIdentifier
     /// Where the last pid-targeted command went (keyboard follows the last click).
-    public private(set) var lastPID: pid_t?
+    public private(set) var lastPID: pid_t? { didSet { frontWhenActing = frontmostPID() } }
+    var frontWhenActing: pid_t?
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
@@ -252,6 +253,18 @@ public final class Executor {
         if launchingPath != nil { return nil }
         if mode == .background, let last = lastPID { return last }
         return Apps.frontmost.map(\.processIdentifier).flatMap { $0 == ownPID ? nil : $0 }
+    }
+
+    /// The task already opened or used the app: in Background it stays behind.
+    var worksBehind: Bool { mode == .background && lastPID != nil }
+
+    /// A new task starts in the app in front when the user has changed to
+    /// another one since the last action, not in the app used before.
+    func startTask() {
+        guard held.isEmpty, frontmostPID() != frontWhenActing else { return }
+        lastPID = nil
+        launchingPath = nil
+        lastFocused = nil
     }
 
     // MARK: - Execute
@@ -1115,6 +1128,8 @@ public final class Executor {
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
             if axOnly { return Self.axFocusFailed }
+            // Another app's window there would take the click.
+            if targetApp == nil, mode == .background, let p = center, Apps.pidAt(p, excluding: [ownPID]) != pid { return fail(Self.webClickRefused) }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
             }

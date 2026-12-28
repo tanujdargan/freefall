@@ -439,6 +439,12 @@ def test_opening_an_app_and_writing_a_risky_word_in_a_document_do_not_ask(monkey
     assert len(_asked(monkeypatch, 'open "https://shop.test/buy"\n', [FIELD])[0]) == 1
 
 
+def test_a_covered_element_is_reached_by_number_and_never_by_position():
+    t = parse_table(payload(FIELD, dict(SUBMIT, covered=True)))
+    assert t.at(60, 68) is None and t.at(20, 18)[0] == 1
+    assert t.lines()[1] == '#5 button "Submit" (behind another window)'
+
+
 @pytest.mark.parametrize("line", ["press #5", "click 60 68"])
 def test_the_step_that_submits_still_asks(monkeypatch, line):
     asked, _ = _asked(monkeypatch, line + "\n", [FIELD, SUBMIT])

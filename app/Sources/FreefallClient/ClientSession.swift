@@ -885,6 +885,7 @@ public final class ClientSession {
     var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
+    var startedTask: String?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
 
     /// After each frame, read the element table of the app being worked in
@@ -892,8 +893,8 @@ public final class ClientSession {
     /// brain knows the table it has still holds for this frame). With a target
     /// app that is the target (in Private mode, the process instance the
     /// capture is bound to). On the whole screen it is the app keys go to, and
-    /// only the elements the screenshot shows (`ElementReader.Shown`). One
-    /// read at a time; the newest frame waiting goes next.
+    /// the elements the screenshot does not show are left out or marked
+    /// (`ElementReader.Shown`). One read at a time; the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
         guard !stopped else { return }
         let bound = capturer?.bound
@@ -904,13 +905,13 @@ public final class ClientSession {
         }
         readingElements = true
         let target = config.targetApp
-        let acting = executor.actingPID
+        let acting = executor.actingPID, behind = executor.worksBehind
         let hidesManagers = config.capture.hidePasswordManagers
         axWork.async { [weak self] in
             let t0 = Date()
             let app = target == nil ? acting.flatMap { NSRunningApplication(processIdentifier: $0) }
                                     : AXSearch.app(target: target, bound: bound)
-            let shown = target == nil ? app.map { ElementReader.Shown(pid: $0.processIdentifier, hidePasswordManagers: hidesManagers) } : nil
+            let shown = target == nil ? app.map { ElementReader.Shown(pid: $0.processIdentifier, hidePasswordManagers: hidesManagers, behind: behind) } : nil
             let (entries, truncated) = ElementReader.table(of: app, mapping: mapping, shown: shown)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
@@ -1114,6 +1115,10 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.state == "active", t.task_id != startedTask {
+                    startedTask = t.task_id
+                    executor.startTask()
+                }
                 events.task(t)
             }
         case EventType.axQuery:
