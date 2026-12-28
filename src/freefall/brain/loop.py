@@ -59,6 +59,7 @@ from ..safety.gate import (
     has_line_break,
     leaves_field_at,
     presses_focus,
+    text_field,
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -1155,7 +1156,14 @@ class Brain:
             # One word typed into a password, sign-in, signature or card
             # field always asks (SafetyGate.always_ask), so that field is
             # the target even without a space to press anything.
-            out += [f for f in self._focused() if always_ask_target(f, screen, weak=True)]
+            focused = self._focused()
+            # A field known to take the text: the gate judges the typing, not
+            # every word of the task ("fill this in but don't submit it").
+            out += (
+                focused
+                if focused and all(text_field(f) for f in focused)
+                else [f for f in focused if always_ask_target(f, screen, weak=True)]
+            )
         targets = [e for e in out if e]
         blind = ""
         if self.reads_tables():
@@ -2502,6 +2510,8 @@ class Brain:
             return bool(before.strip()) and any(is_message_field(f) for f in fields)
         if v in ("click", "double", "el_press"):
             el = a.get("element") if v == "el_press" else (self._hit(a["x"], a["y"]) if "x" in a else None)
+            if isinstance(el, dict) and _takes_text(el):
+                return False  # a click into a field only focuses it
             names = element_names(el) if isinstance(el, dict) else []
             if any(SEND_TARGET.search(n) for n in names):
                 return True

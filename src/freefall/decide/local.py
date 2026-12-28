@@ -43,6 +43,19 @@ BACKS_OUT = re.compile(
     r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
     re.I,
 )
+# Button names that finish something without saying what: the gate reads the
+# task too for these (SafetyGate.risk). The whole name only.
+FINISHES = re.compile(
+    r"^(ok(ay)?|yes|confirm|continue|proceed|finish|done|complete|apply|accept|agree|go|"
+    r"aceptar|sí|confirmar|continuar|valider|confirmer|continuer|oui|ja|bestätigen|weiter|fertig|sim|concluir|"
+    r"ок|да|подтвердить|продолжить|готово|确定|确认|继续|確定|確認|続行|はい|확인|계속|예|موافق|نعم|تأكيد|متابعة|ठीक है|हाँ|जारी रखें|"
+    r"sign[\s-]?up|register|enrol+|subscribe|donate|rsvp|join|(book|reserve|apply|join|register|subscribe|donate) now|"
+    r"create (an |my |your )?account|confirm (my |your |the )?(order|booking|reservation)|"
+    r"regístrate|registrarse|suscribirse|crear (una )?cuenta|reservar|s['’]inscrire|s['’]abonner|créer un compte|réserver|"
+    r"registrieren|abonnieren|konto erstellen|jetzt buchen|inscrever-se|cadastrar(-se)?|criar conta|"
+    r"зарегистрироваться|подписаться|注册|註冊|订阅|登録|登録する|가입|가입하기|구독|تسجيل|اشتراك|साइन अप करें)$",
+    re.I,
+)
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"

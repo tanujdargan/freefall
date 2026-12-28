@@ -394,6 +394,65 @@ def test_a_whole_screen_client_sends_tables_too():
     asyncio.run(run())
 
 
+SUBMIT = dict(n=5, role="AXButton", title="Submit", x=40, y=60, w=40, h=16)
+
+
+def _asked(monkeypatch, script, els, task="fill in this form but don't submit it"):
+    """The lines that asked and the lines that ran, whole screen, offline risk check."""
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script=[script]))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")  # a task's start checks that one is set
+    asked, ran = [], []
+
+    async def run():
+        async with client(target=None) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"  # the demo planner runs in dry-run only
+            await send(ws, "ax.elements", **payload(*els))
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text=task)
+            while True:
+                e = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                if e["type"] == "confirm.request":
+                    asked.append(e["data"]["summary"])
+                    await send(ws, "confirm.reply", confirm_id=e["data"]["confirm_id"], approved=True)
+                elif e["type"] == "computer.commands":
+                    c = e["data"]["cmds"][0]
+                    ran.append(c["line"])
+                    await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                    if len(ran) == len(script.strip().splitlines()):
+                        return
+
+    asyncio.run(run())
+    return asked, ran
+
+
+def test_a_word_in_the_task_does_not_make_field_steps_ask(monkeypatch):
+    # "submit" in the request used to make every click ask, and the clicks
+    # then counted as messages already sent.
+    script = 'press #1\ntype #1 "Ada Lovelace"\nclick 20 18\ntype "Ada Lovelace"\nclick 20 18\n'
+    asked, ran = _asked(monkeypatch, script, [FIELD, SUBMIT])
+    assert asked == [] and len(ran) == 5
+
+
+@pytest.mark.parametrize("line", ["press #5", "click 60 68"])
+def test_the_step_that_submits_still_asks(monkeypatch, line):
+    asked, _ = _asked(monkeypatch, line + "\n", [FIELD, SUBMIT])
+    assert len(asked) == 1
+    asked, _ = _asked(monkeypatch, line + "\n", [FIELD, SUBMIT], task="fill in the form")  # whatever the task says
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("name", ["Sign up", "OK", "Continue", ""])
+def test_a_button_that_does_not_say_what_it_does_is_judged_with_the_task(monkeypatch, name):
+    button = dict(SUBMIT, title=name)
+    assert len(_asked(monkeypatch, "press #5\n", [FIELD, button])[0]) == 1  # "... but don't submit it"
+    assert len(_asked(monkeypatch, "press #5\n", [FIELD, button], task="buy the blue lamp")[0]) == 1
+
+
+def test_a_click_on_something_nobody_named_still_asks_in_a_risky_task(monkeypatch):
+    asked, _ = _asked(monkeypatch, "click 120 90\n", [FIELD, SUBMIT])
+    assert len(asked) == 1
+
+
 def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
     planner = FakeProvider(script=['type #1 "Jev"\npress #2\ndone "searched"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
