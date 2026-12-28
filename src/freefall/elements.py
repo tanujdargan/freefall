@@ -7,9 +7,10 @@ element by id (`press #12`, `type #7 "Jev"`, `focus #3`) instead of guessing
 pixels. The client re-reads the element before acting and refuses with
 `stale_target` when its role, name or frame changed since the table.
 
-Privacy: tables are accepted only from a client that limits capture and input
-to one target app; the client reads only that app's process. Elements whose
-centre is outside the frame are dropped here as well, so nothing the
+Privacy: with a target app the client reads only that app's process. Without
+one it reads the app being worked in and lists only what the whole-screen frame
+shows of it: nothing covered by another app's window or blacked out as a
+password manager. Elements whose centre is outside the frame are dropped here as well, so nothing the
 screenshot does not show reaches a model through the table.
 """
 
@@ -118,6 +119,15 @@ class ElementTable:
     def __len__(self) -> int:
         return len(self.elements)
 
+    def at(self, x: int, y: int) -> tuple[int, dict] | None:
+        """The smallest element the frame shows under a point, with its number."""
+        hits = [
+            (el["w"] * el["h"], n, el)
+            for n, el in self.elements.items()
+            if not el.get("covered") and el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+        ]
+        return min(hits, key=lambda h: h[:2])[1:] if hits else None
+
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
@@ -143,7 +153,8 @@ class ElementTable:
                 line += " (disabled)"
             if el.get("layer"):
                 line += f" (in open {el['layer']})"
-            out.append(f"{line} @{cx},{cy}")
+            # No point for one the screenshot does not show: a click there lands on another app.
+            out.append(f"{line} (behind another window)" if el.get("covered") else f"{line} @{cx},{cy}")
         return out
 
     def state_text(self, limit: int = 40) -> str:
@@ -200,6 +211,8 @@ def parse_table(data: dict) -> ElementTable:
             el["enabled"] = False
         if e.get("layer") in LAYERS:
             el["layer"] = e["layer"]
+        if e.get("covered") is True:
+            el["covered"] = True
         out[n] = el
         if len(out) >= MAX_ELEMENTS:
             break

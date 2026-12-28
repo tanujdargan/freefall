@@ -363,6 +363,7 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        result.unverified = isinstance(observed, dict) and observed.get("unverified") == "true"
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
@@ -386,6 +387,13 @@ RECOVERY_HINTS = {
     "in an app that is already open.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
+    "background_click": "the page takes no click there in Background mode, so nothing was clicked. Use the page's "
+    "elements listed this turn (press #N), or the keyboard; if neither works, say so with say.",
+    "focus_unverified": "that field did not take keyboard focus, so nothing was typed. Use type #N on its element, or "
+    "try once more on the new screenshot.",
+    "replacement_unverified": "the field did not take the new text. Look at the screenshot for what it holds now "
+    "before you type again.",
+    "selection_unverified": "the text could not be selected. To replace what a one-line field holds, use type #N.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
@@ -393,7 +401,7 @@ RECOVERY_HINTS = {
     '(type "text", not type #N); if it really needs focus, say so with say and ask the user to switch to Drive '
     "mode.",
 }
-MAX_RECOVERIES = 2  # refusals in a row before the task stops
+MAX_RECOVERIES = 5  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 

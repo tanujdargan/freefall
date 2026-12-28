@@ -80,7 +80,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, FINISHES, SORTED_ORDER, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -2298,6 +2298,17 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+def _finishes(el: dict) -> bool:
+    """A button, or what a page styles as one (a link, an icon, a group),
+    whose name, if any, does not say what pressing it does."""
+    if text_field(el):
+        return False
+    names = element_names(el)
+    if not names:
+        return element_role(el) in ("button", "link", "image", "group", "menuitem")
+    return any(FINISHES.match(normalize(n).strip()) for n in names)
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -2596,7 +2607,9 @@ class SafetyGate:
         t0 = time.perf_counter()
         answers = None
         backend = ""
-        if self.decider is not None:
+        # The offline word list as the chosen decider is the fallback below: it
+        # must not read the whole task where the target is named.
+        if self.decider is not None and not isinstance(self.decider, LocalDecider):
             try:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
@@ -2633,8 +2646,19 @@ class SafetyGate:
         # Return in a compose box sends ("send Bob the report").
         # A text-only decider cannot see a pixel target either (it scored
         # `click 812 640` in "reply to Bob" 0.03), so it never scores below this.
+        # So does a button whose name does not say what it does (OK, Continue,
+        # Sign up, or no name at all): what it finishes is in the task.
         decided = score if answers is not None else None
-        answers = await self.fallback.decide([question], text=text if not what or is_focus_key(cmd) else action)
+        # `open` names what it opens, Cmd+N only opens a window, and a line typed into a known field
+        # sends nothing by itself: the Return or the button after it does.
+        els = self._elements(cmd, targets)
+        new_window = cmd.verb == "press" and set(cmd.args["keys"]) in ({"cmd", "n"}, {"control", "n"})
+        named = (
+            (what or cmd.verb == "open" or new_window) and not is_focus_key(cmd) and not any(_finishes(e) for e in els)
+        )
+        if cmd.verb in TEXT_VERBS and els and all(text_field(e) for e in els) and plain_line(cmd.args["text"]):
+            action = f"Proposed action: {cmd.verb}{target}"
+        answers = await self.fallback.decide([question], text=action if named else text)
         backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         a = risk_answer(answers, question.name)

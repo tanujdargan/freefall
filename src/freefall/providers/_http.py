@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from typing import Any, AsyncIterator
 
 import httpx
@@ -30,6 +31,13 @@ def timeout_for(url: str) -> httpx.Timeout:
     return LOCAL_TIMEOUT if host and _is_loopback(host) else DEFAULT_TIMEOUT
 
 
+# A connection waits this long for the next turn: a new one costs several
+# round trips before the screenshot even starts to upload.
+LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60)
+# The end of a stream follows its [DONE] at once; a server that holds the
+# stream open instead delays the turn by no more than this.
+DRAIN_S = 0.25
+
 USER_AGENT = "freefall/0.1"
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
@@ -53,6 +61,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
+            limits=LIMITS,
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
         )
@@ -97,7 +106,8 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
-    async for line in resp.aiter_lines():
+    lines = resp.aiter_lines()
+    async for line in lines:
         if not line:
             yield None
         elif line.startswith("data:"):
@@ -106,6 +116,11 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                # Read to the end: a reply left unread closes its connection.
+                with suppress(TimeoutError, httpx.HTTPError):
+                    async with asyncio.timeout(DRAIN_S):
+                        async for _ in lines:
+                            pass
                 break
             yield data
     if not saw_data:

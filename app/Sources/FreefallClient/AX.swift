@@ -163,7 +163,8 @@ public struct AXNode: CustomStringConvertible {
         "AXLink", "AXDisclosureTriangle", "AXMenuBarItem", "AXTab",
     ]
 
-    public var isText: Bool { Self.textRoles.contains(role) }
+    /// A number box in a web page reports the role of a stepper; it takes typed text too.
+    public var isText: Bool { Self.textRoles.contains(role) || (role == "AXIncrementor" && isSettable(kAXValueAttribute)) }
     public var isPressable: Bool { Self.pressRoles.contains(role) || actions.contains(kAXPressAction) && role != "AXWindow" }
 
     /// A password field (NSSecureTextField reports role AXTextField with

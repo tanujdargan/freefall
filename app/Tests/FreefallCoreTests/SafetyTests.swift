@@ -149,6 +149,28 @@ import Testing
         #expect(!h.isStale(seq: nil, now: 9.0))
     }
 
+    @Test func onlyAChangeAtTheTargetMakesItStale() {
+        // 1280 x 800 sampled every 5 px, as the capture does.
+        func picture(_ changed: [(col: Int, row: Int)] = []) -> FrameHistory.LumaGrid {
+            var cells = [UInt8](repeating: 200, count: 256 * 160)
+            for c in changed { cells[c.row * 256 + c.col] = 20 }
+            return .init(cells: cells, cols: 256, width: 1280, height: 800)
+        }
+        func stale(_ now: FrameHistory.LumaGrid, at p: (x: Int, y: Int) = (640, 400)) -> Bool {
+            var h = FrameHistory(staleMs: 1500)
+            h.record(seq: 1, ts: 0, changedRect: nil, grid: picture())
+            // Two far changes, reported as the one rectangle around both.
+            h.record(seq: 2, ts: 1, changedRect: [0, 0, 1280, 800], grid: now)
+            return h.isStale(seq: 1, now: 3, point: p)
+        }
+        #expect(!stale(picture([(2, 2), (3, 2), (250, 155), (251, 155)])))  // a clock and a spinner in two corners
+        #expect(stale(picture([(127, 80), (129, 80)])))  // what is under the point changed
+        #expect(!stale(picture([(128, 79), (128, 80), (128, 81)])))  // a text caret blinks there
+        #expect(stale(picture([(0, 0), (1, 0)]), at: (0, 0)))  // the corner is compared, not skipped
+        // Pictures of two sizes cannot be compared: the rectangle decides.
+        #expect(stale(.init(cells: [1, 2], cols: 2, width: 2, height: 1)))
+    }
+
     @Test func heartbeatsNeverMakeACommandStale() {
         var h = FrameHistory(staleMs: 1500)
         h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 872, 576])

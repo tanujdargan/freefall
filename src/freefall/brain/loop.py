@@ -59,6 +59,7 @@ from ..safety.gate import (
     has_line_break,
     leaves_field_at,
     presses_focus,
+    text_field,
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -1070,15 +1071,8 @@ class Brain:
 
     def _hit(self, x: int, y: int) -> dict | None:
         """The smallest element of this turn's table under a point, or None."""
-        table = self.table
-        if table is None:
-            return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        hit = self.table.at(x, y) if self.table is not None else None
+        return hit[1] if hit else None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -1155,7 +1149,14 @@ class Brain:
             # One word typed into a password, sign-in, signature or card
             # field always asks (SafetyGate.always_ask), so that field is
             # the target even without a space to press anything.
-            out += [f for f in self._focused() if always_ask_target(f, screen, weak=True)]
+            focused = self._focused()
+            # A field known to take the text: the gate judges the typing, not
+            # every word of the task ("fill this in but don't submit it").
+            out += (
+                focused
+                if focused and all(text_field(f) for f in focused)
+                else [f for f in focused if always_ask_target(f, screen, weak=True)]
+            )
         targets = [e for e in out if e]
         blind = ""
         if self.reads_tables():
@@ -1324,15 +1325,10 @@ class Brain:
         table = self.table
         if table is None or cmd.verb != "point_at":
             return cmd
-        x, y = cmd.args["x"], cmd.args["y"]
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        if not hits:
+        hit = table.at(cmd.args["x"], cmd.args["y"])
+        if not hit:
             return cmd
-        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+        n, el = hit
         label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
         return Command(
@@ -1852,6 +1848,8 @@ class Brain:
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
         status = "ok" if res.error is None else f"error: {res.error}"
+        if res.unverified:
+            status = "sent, but the app did not confirm it: check the screenshot"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
         if verdict.action == "confirm":
@@ -2500,6 +2498,8 @@ class Brain:
             return bool(before.strip()) and any(is_message_field(f) for f in fields)
         if v in ("click", "double", "el_press"):
             el = a.get("element") if v == "el_press" else (self._hit(a["x"], a["y"]) if "x" in a else None)
+            if isinstance(el, dict) and _takes_text(el):
+                return False  # a click into a field only focuses it
             names = element_names(el) if isinstance(el, dict) else []
             if any(SEND_TARGET.search(n) for n in names):
                 return True
