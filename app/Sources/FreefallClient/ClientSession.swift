@@ -887,14 +887,15 @@ public final class ClientSession {
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
 
-    /// After each frame, read the target app's element table for it and send
-    /// it when it changed (else a short `unchanged` note, so the brain knows
-    /// the table it has still holds for this frame). Only with a target app:
-    /// the table holds that app's elements and nothing else (in Private mode,
-    /// of the process instance the capture is bound to). One read at a time;
-    /// the newest frame waiting goes next.
+    /// After each frame, read the element table of the app being worked in
+    /// and send it when it changed (else a short `unchanged` note, so the
+    /// brain knows the table it has still holds for this frame). With a target
+    /// app that is the target (in Private mode, the process instance the
+    /// capture is bound to). On the whole screen it is the app keys go to, and
+    /// only the elements the screenshot shows (`ElementReader.Shown`). One
+    /// read at a time; the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
-        guard config.targetApp != nil, !stopped else { return }
+        guard !stopped else { return }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
@@ -903,10 +904,14 @@ public final class ClientSession {
         }
         readingElements = true
         let target = config.targetApp
+        let acting = executor.actingPID
+        let hidesManagers = config.capture.hidePasswordManagers
         axWork.async { [weak self] in
             let t0 = Date()
-            let app = AXSearch.app(target: target, bound: bound)
-            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let app = target == nil ? acting.flatMap { NSRunningApplication(processIdentifier: $0) }
+                                    : AXSearch.app(target: target, bound: bound)
+            let shown = target == nil ? app.map { ElementReader.Shown(pid: $0.processIdentifier, hidePasswordManagers: hidesManagers) } : nil
+            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping, shown: shown)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }

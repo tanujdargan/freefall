@@ -246,6 +246,14 @@ public final class Executor {
         return nil
     }
 
+    /// The app being worked in, without waiting for one still launching: the
+    /// one keys go to in Background, else the one in front.
+    var actingPID: pid_t? {
+        if launchingPath != nil { return nil }
+        if mode == .background, let last = lastPID { return last }
+        return Apps.frontmost.map(\.processIdentifier).flatMap { $0 == ownPID ? nil : $0 }
+    }
+
     // MARK: - Execute
 
     /// Marks the time this executor acts, so nothing it posts can approve

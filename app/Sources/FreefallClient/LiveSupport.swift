@@ -10,7 +10,7 @@ extension AXNode: ContextNode {}
 /// "the second result") against these before it pays for a grounding model.
 public enum AXSearch {
     static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
-        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
+        "AXIncrementor", "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
     ])
 
     /// The app AX may read. With a target set, only that target: the process
@@ -43,7 +43,8 @@ public enum AXSearch {
     /// Return there search without asking, and never trusts a field's label
     /// for that ("Email address" is a form field).
     public static func reportedRole(role: String, subrole: String) -> String {
-        role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
+        if role == "AXIncrementor" { return "AXTextField" }  // a web page's number box: text goes in it
+        return role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
@@ -53,7 +54,7 @@ public enum AXSearch {
 
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
         var out: [(AXNode, AXElementInfo)] = []
@@ -72,12 +73,15 @@ public enum AXSearch {
         // have had walked from its window: the gate reads it.
         stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
         var seen = 0
-        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
+        var visited: Set<AXUIElement> = []  // a web table lists each cell under its row and under its column
+        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit,
+              until.map({ Date() < $0 }) ?? true {
             seen += 1
             // An open container is walked once, from its own entry: not again
             // from its window, nor from a dialog window it sits in (a popover
             // or sheet inside a dialog).
             if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
+            guard visited.insert(n.element).inserted else { continue }
             let role = n.role, subrole = n.subrole
             if isSecure(role: role, subrole: subrole) {
                 // Listed by role and frame only (never a name or value), so
