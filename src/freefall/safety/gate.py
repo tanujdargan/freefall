@@ -2299,11 +2299,14 @@ def risk_answer(answers, name: str) -> Answer | None:
 
 
 def _finishes(el: dict) -> bool:
-    """A button whose name, if any, does not say what pressing it does."""
-    if el.get("role") not in ("AXButton", "button"):
+    """A button, or what a page styles as one (a link, an icon, a group),
+    whose name, if any, does not say what pressing it does."""
+    if text_field(el):
         return False
     names = element_names(el)
-    return not names or any(FINISHES.match(normalize(n).strip()) for n in names)
+    if not names:
+        return element_role(el) in ("button", "link", "image", "group", "menuitem")
+    return any(FINISHES.match(normalize(n).strip()) for n in names)
 
 
 class SafetyGate:

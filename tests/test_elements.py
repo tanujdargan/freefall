@@ -453,9 +453,19 @@ def test_the_step_that_submits_still_asks(monkeypatch, line):
     assert len(asked) == 1
 
 
-@pytest.mark.parametrize("name", ["Sign up", "OK", "Continue", ""])
-def test_a_button_that_does_not_say_what_it_does_is_judged_with_the_task(monkeypatch, name):
-    button = dict(SUBMIT, title=name)
+@pytest.mark.parametrize(
+    "role, name",
+    [
+        ("AXButton", "Sign up"),
+        ("AXButton", "OK"),
+        ("AXButton", ""),
+        ("AXLink", "Continue"),
+        ("AXLink", ""),
+        ("AXImage", ""),
+    ],
+)
+def test_a_button_that_does_not_say_what_it_does_is_judged_with_the_task(monkeypatch, role, name):
+    button = dict(SUBMIT, role=role, title=name)
     assert len(_asked(monkeypatch, "press #5\n", [FIELD, button])[0]) == 1  # "... but don't submit it"
     assert len(_asked(monkeypatch, "press #5\n", [FIELD, button], task="buy the blue lamp")[0]) == 1
 
