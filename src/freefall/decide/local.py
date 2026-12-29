@@ -69,6 +69,9 @@ IMPERATIVE = re.compile(
 # are not split by \b). More risk words only ever ask for more confirmations.
 _RISKY_WORDS = (
     "envía|enviar|envia|manda|mandar|borra|borrar|elimina|eliminar|compra|comprar|paga|pagar|publica|publicar|"
+    # The object joins the verb: envíala, mándaselo, enviarlos ("mandala" is a drawing).
+    "(?:env[ií]a|mánda|b[oó]rra|elim[ií]na|c[oó]mpra|p[aá]ga|publ[ií]ca|enviar|mandar|borrar|eliminar|comprar|pagar|publicar)"
+    "(?:me|te|se|nos)?l[aeo]s?|"
     "transfiere|transferir|suprimir|pago|contraseña|iniciar sesión|darse de baja|darme de baja|"
     "cancelar (?:la )?suscripción|realizar pedido|enviando|envío|envíos|eliminando|eliminación|borrando|"
     "pagando|pagos|comprando|contraseñas|suprime|suprimiendo|"  # es

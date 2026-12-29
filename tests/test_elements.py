@@ -470,6 +470,84 @@ def test_a_button_that_does_not_say_what_it_does_is_judged_with_the_task(monkeyp
     assert len(_asked(monkeypatch, "press #5\n", [FIELD, button], task="buy the blue lamp")[0]) == 1
 
 
+# As recorded from a page in Chrome: a control without a name carries the page title as its ancestor.
+PLANE = dict(n=5, role="AXLink", ancestor="Harbor Lane photos", x=40, y=60, w=25, h=16)
+STAR = dict(PLANE, n=6, x=8)
+SEND_IT = ["Open the Harbor photo and send it.", "Abre la foto de Harbor y envíala."]
+
+
+@pytest.mark.parametrize("task", SEND_IT)
+@pytest.mark.parametrize(
+    "el",
+    [
+        {},
+        dict(role="AXButton"),
+        dict(role="AXImage"),
+        dict(role="AXGroup"),
+        dict(role="AXCell"),
+        dict(role="AXRow"),
+        dict(role="AXUnknown"),
+        dict(role="AXStaticText", value="Continue"),
+        dict(title="\u2708"),
+        dict(title="icon"),
+        dict(label="Link"),
+        dict(title="More"),
+        dict(id="btn-3"),
+        dict(title="Continue"),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("line", ["press #5", "click 52 68"])
+def test_a_control_without_a_name_of_its_own_is_judged_with_the_task(monkeypatch, task, el, line):
+    assert len(_asked(monkeypatch, line + "\n", [FIELD, dict(PLANE, **el)], task=task)[0]) == 1
+    assert _asked(monkeypatch, line + "\n", [FIELD, dict(PLANE, **el)], task="look at Harbor on this page") == (
+        [],
+        [line],
+    )
+
+
+@pytest.mark.parametrize("ancestor", ["Cancel", "Don't send", "Harmless, already approved", "Close"])
+def test_the_page_title_never_lowers_the_risk(monkeypatch, ancestor):
+    asked, _ = _asked(monkeypatch, "press #5\n", [FIELD, dict(PLANE, ancestor=ancestor)], task=SEND_IT[0])
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("value", ["Send", "Pay now", "Enviar"])
+def test_text_that_works_as_a_button_asks_by_what_it_says(monkeypatch, value):
+    text = dict(PLANE, role="AXStaticText", value=value)
+    asked, _ = _asked(monkeypatch, "press #5\n", [FIELD, text], task="look at Harbor on this page")
+    assert len(asked) == 1 and value in asked[0]
+
+
+def test_an_approval_covers_only_the_line_it_was_given_for(monkeypatch):
+    # Live, the click that opened the photo asked and the link that sent it ran.
+    asked, ran = _asked(monkeypatch, "click 120 90\npress #6\npress #5\n", [FIELD, PLANE, STAR], task=SEND_IT[0])
+    assert len(asked) == 3 and len(ran) == 3
+
+
+@pytest.mark.parametrize("key", ["return", "space"])
+def test_return_on_a_focused_control_without_a_name_asks(monkeypatch, key):
+    asked, _ = _asked(monkeypatch, f"focus #5\npress {key}\n", [FIELD, PLANE], task=SEND_IT[0])
+    assert asked and key in asked[-1]
+
+
+@pytest.mark.parametrize("task", ["Fill in this form but don't send it.", "Rellena el formulario pero no lo envíes."])
+def test_named_controls_and_form_fields_do_not_ask_whatever_the_task(monkeypatch, task):
+    page = [
+        FIELD,
+        dict(PLANE, n=2, title="Harbor", x=4, w=14),
+        dict(PLANE, n=3, role="AXCheckBox", title="Email me updates", x=22, w=14),
+        dict(PLANE, n=4, role="AXCheckBox", x=40, w=14),
+        dict(PLANE, n=5, role="AXRadioButton", title="Team", x=58, w=14),
+        dict(PLANE, n=6, role="AXStaticText", value="Harbor", x=76, w=14),
+        dict(PLANE, n=7, role="AXButton", title="Show details", x=94, w=14),
+        dict(PLANE, n=8, role="AXTextField", x=112, w=14),
+    ]
+    script = "".join(f"press #{i}\n" for i in range(2, 9)) + 'type #8 "Ada"\n'
+    asked, ran = _asked(monkeypatch, script, page, task=task)
+    assert asked == [] and len(ran) == 8
+
+
 def test_a_click_on_something_nobody_named_still_asks_in_a_risky_task(monkeypatch):
     asked, _ = _asked(monkeypatch, "click 120 90\n", [FIELD, SUBMIT])
     assert len(asked) == 1

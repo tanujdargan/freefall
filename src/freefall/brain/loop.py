@@ -38,6 +38,7 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_names,
+    own_names,
     element_describe,
     parse_line,
     quote,
@@ -2503,7 +2504,8 @@ class Brain:
             names = element_names(el) if isinstance(el, dict) else []
             if any(SEND_TARGET.search(n) for n in names):
                 return True
-            return not names and bool(self._typed_since_click.strip()) and self._chat_context()
+            named = isinstance(el, dict) and own_names(el)
+            return not named and bool(self._typed_since_click.strip()) and self._chat_context()
         return False
 
     def _note_typed(self, cmd: Command, focused: list[dict], sent: bool) -> None:

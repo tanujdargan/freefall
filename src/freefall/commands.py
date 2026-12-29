@@ -149,13 +149,23 @@ def element_role(el: dict) -> str:
 def element_describe(el: dict) -> str:
     """`button "Send"`; an unnamed element by its nearest named ancestor
     (`button in "Message actions"`). Untrusted app text, name capped at 80."""
-    name = element_name(el)
+    name = element_name(el) or next(iter(own_names(el)), "")
     if name:
         return f"{element_role(el)} {quote(name[:80])}"
     ancestor = el.get("ancestor")
     if isinstance(ancestor, str) and ancestor.strip():
         return f"{element_role(el)} in {quote(ancestor.strip()[:80])}"
     return element_role(el)
+
+
+def own_names(el: dict) -> list[str]:
+    """What the element itself says to a reader: title, label, placeholder and
+    help, and for plain text the text (a page can make any text a button).
+    Never its id or an ancestor: in a browser that is often the page title."""
+    keys = ("title", "label", "placeholder", "help")
+    if element_role(el) in ("statictext", "text") and len(str(el.get("value") or "")) <= 60:
+        keys += ("value",)  # longer text is a paragraph, not a button
+    return [v.strip() for k in keys if isinstance(v := el.get(k), str) and v.strip()]
 
 
 def element_names(el: dict) -> list[str]:
