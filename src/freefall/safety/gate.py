@@ -81,7 +81,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, FINISHES, SORTED_ORDER, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, FINISHES, SORTED_ORDER, LocalDecider, normalize, reaches_out, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -2322,6 +2322,19 @@ def _unclear(el: dict) -> bool:
     return any(FINISHES.match(n) for n in names)
 
 
+UNNAMED_AFTER_TEXT = "this may send what was typed: the control does not say what it does"
+
+
+def _may_send(cmd: Command, els: Sequence[dict]) -> bool:
+    """A press that could send, share or book: a click, or Space or Return
+    anywhere but in a search or address field, where it only looks something up."""
+    if is_focus_key(cmd):
+        return not (els and all(search_or_address_field(e) for e in els))
+    return cmd.verb in ("click", "double", "el_press") or (
+        cmd.verb in ("hold", "release") and cmd.args.get("key") in ("mouse", "all")
+    )
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -2682,6 +2695,8 @@ class SafetyGate:
             backend = f"{backend} (offline check returned no usable risk score)"
         elif decided is not None:
             score = max(score, decided)
+        if score is not None and not named and _may_send(cmd, els) and reaches_out(context.split("\nRecent:")[0]):
+            score = 1.0
         return score, ms, backend
 
     async def assess(
@@ -2696,6 +2711,7 @@ class SafetyGate:
         app: str | None = None,
         screen: Sequence[dict] = (),
         blind: str = "",
+        composed: bool = False,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2716,7 +2732,10 @@ class SafetyGate:
         expiry date asks when another element names a card). `blind`: why the
         brain could not read what this line lands on although it reads the
         screen (no table for the frame, an older one, no named focus); a line
-        that lands somewhere then asks, whatever the confirmations setting."""
+        that lands somewhere then asks, whatever the confirmations setting.
+        `composed`: this task already typed into a field, so a press on
+        something that does not say what it does may be the one that sends it.
+        It asks however the task is worded and whatever the score."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2735,6 +2754,10 @@ class SafetyGate:
         if unread:
             allow_fast = False
         v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
+        if composed and v.action == "allow" and self.mode != "off":
+            els = self._elements(cmd, targets) or ([_described(under) or {}] if under else [])
+            if _may_send(cmd, els) and (not els or any(_unclear(e) for e in els)):
+                v = replace(v, action="confirm", reason=UNNAMED_AFTER_TEXT)
         if unread and v.action != "deny":
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)

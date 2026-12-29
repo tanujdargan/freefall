@@ -548,6 +548,68 @@ def test_named_controls_and_form_fields_do_not_ask_whatever_the_task(monkeypatch
     assert asked == [] and len(ran) == 8
 
 
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Message Sam hello",
+        "Tell Sam I'm late",
+        "Text mum good night",
+        "Share this photo with Sam",
+        "Book a table for two",
+        "Partage cette photo avec Sam",
+        "напиши Саше привет",
+        "给小王分享这张照片",
+        "Sam ko bol do main late hoon",
+    ],
+)
+@pytest.mark.parametrize("line", ["press #5", "click 60 68", "click 120 90"])
+def test_a_control_with_no_name_asks_when_the_task_reaches_someone(monkeypatch, line, task):
+    icon = dict(SUBMIT, role="AXLink", title="", ancestor="Harbor photos")
+    assert len(_asked(monkeypatch, line + "\n", [FIELD, icon], task=task)[0]) == 1
+
+
+@pytest.mark.parametrize("task", ["Tell me the weather", "Message Sam hello"])
+def test_a_named_step_asks_nothing_more_whatever_the_task(monkeypatch, task):
+    row = dict(SUBMIT, title="Sam Lee")
+    script = 'press #5\ntype #1 "hello"\n'
+    assert _asked(monkeypatch, script, [FIELD, row], task=task)[0] == []
+
+
+BOX = dict(n=6, role="AXTextArea", title="Message body", x=10, y=30, w=100, h=16)
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Leave a draft in the chat.",
+        "Type sample note in the message box and leave it there.",
+        "Prepare a response to Sam for me to review.",
+        "Fill in the box. Stop before the last step.",
+        "Rédige une réponse en brouillon.",
+        "Escribe un borrador de respuesta.",
+        "下書きを書いて",
+    ],
+)
+@pytest.mark.parametrize("line", ["press #5", "click 60 68", "click 120 90"])
+def test_after_text_is_typed_an_unnamed_control_asks_whatever_the_words(monkeypatch, line, task):
+    icon = dict(SUBMIT, title="")
+    # The click on another control in between does not make the next one safe.
+    script = f'type #6 "sample note"\npress #7\n{line}\n'
+    asked, _ = _asked(monkeypatch, script, [BOX, icon, dict(SUBMIT, n=7, title="Bold", x=90, y=60)], task=task)
+    assert len(asked) == 1
+
+
+def test_typing_in_a_search_field_does_not_make_unnamed_controls_ask(monkeypatch):
+    search, icon = dict(BOX, role="AXSearchField", title="Search"), dict(SUBMIT, title="")
+    script = 'type #6 "lamps"\npress #5\n'
+    assert _asked(monkeypatch, script, [search, icon], task="Find lamps")[0] == []
+
+
+def test_a_task_that_reaches_nobody_presses_an_unnamed_control_without_asking(monkeypatch):
+    icon = dict(SUBMIT, role="AXLink", title="")
+    assert _asked(monkeypatch, "press #5\n", [FIELD, icon], task="Tell me the weather")[0] == []
+
+
 def test_a_click_on_something_nobody_named_still_asks_in_a_risky_task(monkeypatch):
     asked, _ = _asked(monkeypatch, "click 120 90\n", [FIELD, SUBMIT])
     assert len(asked) == 1
