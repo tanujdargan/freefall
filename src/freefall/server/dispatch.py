@@ -12,7 +12,7 @@ from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import NEEDS_CURSOR, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
@@ -594,7 +594,8 @@ class SessionBrain(Brain):
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
-                self.killswitch.trigger(timing.extra.get("stop_reason") or "command failed or denied")
+                why = NEEDS_CURSOR if self._dead_end and error == "background_click" else "command failed or denied"
+                self.killswitch.trigger(timing.extra.get("stop_reason") or why)
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:

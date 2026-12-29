@@ -587,8 +587,12 @@ public final class Executor {
         return c.press() ? out("ax-press", verified: false) : nil
     }
 
+    /// Chrome answers "success" to a press on an element that lists no press
+    /// action, and does nothing: that is a refusal, not a click.
+    static func takesPress(_ actions: [String]) -> Bool { actions.contains(kAXPressAction) }
+
     func pressInPage(_ n: AXNode, planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome? {
-        return pressInPage(PageControl(role: n.role, value: { n.value }, focus: { self.focusNode(n) }, press: { n.perform(kAXPressAction) },
+        return pressInPage(PageControl(role: n.role, value: { n.value }, focus: { self.focusNode(n) }, press: { Self.takesPress(n.actions) && n.perform(kAXPressAction) },
                                        key: { self.postKey($0, to: n.pid) }, summary: { n.summary }),
                            planned: planned, cursor: cursor)
     }

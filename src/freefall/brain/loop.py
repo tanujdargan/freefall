@@ -38,6 +38,7 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_names,
+    own_names,
     element_describe,
     parse_line,
     quote,
@@ -120,6 +121,9 @@ RETARGET_POLL_S = 0.05
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+# Background: what the user reads when a page takes none of its clicks.
+NEEDS_CURSOR = "this page needs Cursor mode"
+SAME_POINT_PX = 24  # a second click this near the first is the same try
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -721,6 +725,11 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        # Background: targets that did nothing, and how often (`_no_effect`).
+        self._dead: list[list] = []  # [target, tries]
+        self._dead_end = False  # a target was given up and nothing has worked since
+        self._dead_tries = 0  # lines skipped because their target was given up
+        self._unverified = False  # the last action that ran: the app did not confirm it
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
         self._turn_typed = False  # this turn has a type line among its actions (type, write, type #N)
         self._turn_submits = False  # this turn's last typing was submitted with Return (an installer's "y")
@@ -1613,7 +1622,9 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
-        if (cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS) and self._repeats(cmd):
+        repeats = (cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS) and self._repeats(cmd)
+        dead = self._given_up(cmd)
+        if repeats or dead:
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
@@ -1625,7 +1636,10 @@ class Brain:
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
             self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            why = "it did nothing twice" if dead else "the same action already ran in the last two turns"
+            self.confirmed.append(f"{cmd.as_written} (skipped: {why})")
+            if dead:
+                self._dead_tries += 1
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
@@ -1837,6 +1851,7 @@ class Brain:
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
+                self._unverified = res.unverified
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
         if res.error is None:
@@ -1876,6 +1891,8 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            if res.error.split(":")[0] == "background_click":
+                self._no_effect(cmd)
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
@@ -2423,6 +2440,59 @@ class Brain:
             self._turn_submits = True
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
+    def _target(self, cmd: Command) -> tuple | None:
+        """What a line acts on, to tell a second try at it from another way:
+        the element (named, at its place), else the point; the keys of a press."""
+        a = cmd.args
+        if cmd.verb == "press":
+            return ("keys", cmd.as_written)
+        el = a.get("element") if cmd.verb == "el_press" else None
+        if cmd.verb in ("click", "double") and "x" in a:
+            el = self._hit(a["x"], a["y"])
+            if el is None:
+                return ("point", a["x"], a["y"])
+        return ("element", element_describe(el), el.get("x"), el.get("y")) if el else None
+
+    def _tries(self, cmd: Command) -> list | None:
+        target = self._target(cmd) if self.cfg.background and not self.cfg.dry_run else None
+        for tried in self._dead if target else ():
+            t = tried[0]
+            if t == target or (
+                t[0] == target[0] == "point" and max(abs(t[1] - target[1]), abs(t[2] - target[2])) <= SAME_POINT_PX
+            ):
+                return tried
+        return None
+
+    def _given_up(self, cmd: Command) -> bool:
+        tried = self._tries(cmd)
+        return tried is not None and tried[1] >= 2
+
+    def _no_effect(self, cmd: Command) -> None:
+        """Background: the page refused this line, or nothing visible came of
+        it. A second time gives the target up. Only repeats of what did
+        nothing count, never how many turns or how long a task takes."""
+        tried = self._tries(cmd)
+        if tried is None:
+            target = self._target(cmd)
+            if target is None or not self.cfg.background or self.cfg.dry_run:
+                return
+            self._dead.append(tried := [target, 0])
+        tried[1] += 1
+        if tried[1] == 2:
+            self._dead_end = True
+            self._log("target_given_up", line=cmd.raw, turn=self._turn_no)
+            self.feedback.append(
+                f"{cmd.as_written} did nothing twice, so it will not be sent again. Use another way: a different "
+                "listed element, or the keyboard. If there is none, say that this page needs Cursor mode. "
+                "Do not write done."
+            )
+
+    def _end_needs_cursor(self, result: RunResult) -> bool:
+        result.status = "stuck"
+        result.error = result.stuck_reason = NEEDS_CURSOR
+        self._log("needs_cursor", turn=self._turn_no)
+        return True
+
     def _repeats_typing(self) -> bool:
         """This turn types exactly what the last turn that acted typed, with
         the same actions around it. A field that keeps its text holds it once
@@ -2503,7 +2573,8 @@ class Brain:
             names = element_names(el) if isinstance(el, dict) else []
             if any(SEND_TARGET.search(n) for n in names):
                 return True
-            return not names and bool(self._typed_since_click.strip()) and self._chat_context()
+            named = isinstance(el, dict) and own_names(el)
+            return not named and bool(self._typed_since_click.strip()) and self._chat_context()
         return False
 
     def _note_typed(self, cmd: Command, focused: list[dict], sent: bool) -> None:
@@ -2611,6 +2682,8 @@ class Brain:
         more after every copy (public #1313)."""
         acts = self._turn_actions
         self._retyped = False
+        if self._dead_end and self._dead_tries and (self._dead_tries > 1 or len(self._repeat_blocked) == len(acts)):
+            return self._end_needs_cursor(result)
         if not acts:
             # A refused line is never recorded as an action, so a planner that
             # keeps writing one (`press win+r` in Background mode) used to burn
@@ -2777,6 +2850,13 @@ class Brain:
                         f"No visible screen change after {cmd.as_written}. "
                         "Verify the target position or try a different control."
                     )
+                if self._unverified or (self._dead_end and cmd.verb == "press"):
+                    self._no_effect(cmd)
+            elif self._last_mutating_cmd is not None:
+                if tried := self._tries(self._last_mutating_cmd):
+                    self._dead.remove(tried)  # it does something now
+                if not self._unverified:
+                    self._dead_end = False  # another way worked
             self._last_mutating_cmd = None
         return no_change
 
@@ -3041,6 +3121,7 @@ class Brain:
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and not self._retyped  # typing the same text again is not progress (public #1313)
+                and not self._dead_end  # a click the page never took finished nothing
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -3154,6 +3235,9 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self._dead_end and self._done_summary is None and self._asked():
+                self._end_needs_cursor(result)
+                break
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -3222,6 +3306,9 @@ class Brain:
                         continue
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
+                    break
+                if self._dead_end:
+                    self._end_needs_cursor(result)
                     break
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
