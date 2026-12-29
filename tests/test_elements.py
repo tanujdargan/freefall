@@ -641,6 +641,10 @@ def test_a_field_that_only_mentions_searching_still_counts_as_text_to_send(monke
         dict(title="icon-arrow_upward"),
         dict(title="btn-7"),
         dict(title="", id="btn-7"),
+        dict(title="btn_1475"),
+        dict(title="1475"),
+        dict(title="action-1"),
+        dict(title="icon-btn"),
         dict(title="ember-1234"),
         dict(title="react-aria-:r3:"),
         dict(title="composer_action"),
@@ -658,7 +662,7 @@ def test_a_name_that_only_describes_the_picture_asks_after_text(monkeypatch, nam
 @pytest.mark.parametrize(
     "names",
     [dict(title="Show details"), dict(title="×", help="Close"), dict(title="Align left"), dict(title="Circle")]
-    + [dict(title=t) for t in ("10:30am", "2026-12-29", "MP3", "iCloud", "Day 5", "e-mail list", "7")],
+    + [dict(title=t) for t in ("10:30am", "2026-12-29", "MP3", "iCloud", "Day 5", "e-mail list", "7", "31", "2027")],
 )
 def test_a_name_that_says_what_it_does_does_not_ask_after_text(monkeypatch, names):
     script = 'type #6 "sample note"\npress #5\n'

@@ -2329,9 +2329,10 @@ _TOGGLES = {"checkbox", "check box", "radiobutton", "radio button", "radio", "sw
 
 
 # A name written for code, never for a reader: "ember-1234", "react-aria:r3:",
-# "composer_action", "actionButton", "9f8e7d6c5b". Not "10:30am", "MP3" or "iCloud".
+# "composer_action", "actionButton", "9f8e7d6c5b", "1475". Not "10:30am", "MP3",
+# "iCloud", a day or a year.
 _CODE_NAME = re.compile(
-    r"(?=\S*[a-z])(?:[a-z][a-z-]*[-:_.#]+[a-z]*\d[\w:-]*|\w*[a-z0-9]_[a-z0-9]\w*|"
+    r"(?!(?:19|20)\d\d$)\d{4,}|(?=\S*[a-z])(?:[a-z][a-z-]*[-:_.#]+[a-z]*\d[\w:-]*|\w*[a-z0-9]_[a-z0-9]\w*|"
     r"[a-z]{2,}(?:[A-Z][a-z]+)+\d*|(?=[a-f-]*\d)[0-9a-f][0-9a-f-]{7,})"
 )
 
