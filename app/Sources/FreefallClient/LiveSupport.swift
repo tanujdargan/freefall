@@ -57,6 +57,14 @@ public enum AXSearch {
     static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
+        // Chrome lists nothing inside its pages until something asks the app
+        // itself for its role: the walk below starts at the windows, so a
+        // freshly started Chrome showed only its title bar. An app that hangs
+        // gets no more reads: each would wait for seconds.
+        AXUIElementSetMessagingTimeout(root.element, Float(ElementReader.readBudget))
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root.element, kAXRoleAttribute as CFString, &role) != .cannotComplete else { return (a.localizedName, []) }
+        AXUIElementSetMessagingTimeout(root.element, 0)  // back to the default
         var out: [(AXNode, AXElementInfo)] = []
         let windows = root.allWindows
         // Open menus, popovers, sheets and dialogs are walked first, so the
