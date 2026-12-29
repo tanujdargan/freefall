@@ -397,8 +397,9 @@ def test_a_whole_screen_client_sends_tables_too():
 SUBMIT = dict(n=5, role="AXButton", title="Submit", x=40, y=60, w=40, h=16)
 
 
-def _asked(monkeypatch, script, els, task="fill in this form but don't submit it"):
-    """The lines that asked and the lines that ran, whole screen, offline risk check."""
+def _asked(monkeypatch, script, els, task="fill in this form but don't submit it", may_send=None):
+    """The lines that asked and the lines that ran, whole screen, offline risk check.
+    `may_send`: a list that gets each question's flag."""
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script=[script]))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")  # a task's start checks that one is set
     asked, ran = [], []
@@ -413,6 +414,8 @@ def _asked(monkeypatch, script, els, task="fill in this form but don't submit it
                 e = json.loads(await asyncio.wait_for(ws.recv(), 5))
                 if e["type"] == "confirm.request":
                     asked.append(e["data"]["summary"])
+                    if may_send is not None:
+                        may_send.append(e["data"]["may_send"])
                     await send(ws, "confirm.reply", confirm_id=e["data"]["confirm_id"], approved=True)
                 elif e["type"] == "computer.commands":
                     c = e["data"]["cmds"][0]
@@ -605,6 +608,21 @@ def test_typing_in_a_search_field_does_not_make_unnamed_controls_ask(monkeypatch
     assert _asked(monkeypatch, script, [search, icon], task="Find lamps")[0] == []
 
 
+@pytest.mark.parametrize(
+    "task", ["Leave a draft in the chat.", "Message Sam hello", "Prepare a response for my review."]
+)
+def test_a_question_says_when_the_line_may_send_whatever_rule_asked(monkeypatch, task):
+    flags, page = [], [BOX, dict(SUBMIT, role="AXLink", title=""), dict(SUBMIT, n=7, title="Delete", x=90, y=60)]
+    asked, _ = _asked(monkeypatch, 'type #6 "hi"\npress #5\npress #7\n', page, task=task, may_send=flags)
+    assert len(asked) == 2 and flags == [True, False]
+
+
+def test_a_search_does_not_say_the_next_press_may_send(monkeypatch):
+    flags, page = [], [dict(BOX, role="AXSearchField", title="Search"), dict(SUBMIT, title="Delete")]
+    _asked(monkeypatch, 'type #6 "lamps"\npress #5\n', page, task="Find lamps", may_send=flags)
+    assert flags == [False]
+
+
 @pytest.mark.parametrize("field", ["Research notes", "Findings", "Job search summary"])
 def test_a_field_that_only_mentions_searching_still_counts_as_text_to_send(monkeypatch, field):
     script = 'type #6 "sample note"\npress #5\n'
@@ -621,6 +639,13 @@ def test_a_field_that_only_mentions_searching_still_counts_as_text_to_send(monke
         dict(title="", label="Paper plane icon"),
         dict(title="arrow.up.circle.fill"),
         dict(title="icon-arrow_upward"),
+        dict(title="btn-7"),
+        dict(title="", id="btn-7"),
+        dict(title="ember-1234"),
+        dict(title="react-aria-:r3:"),
+        dict(title="composer_action"),
+        dict(title="actionButton"),
+        dict(title="9f8e7d6c5b"),
         dict(title="✈️", label="Show details"),
     ],
 )
@@ -631,7 +656,9 @@ def test_a_name_that_only_describes_the_picture_asks_after_text(monkeypatch, nam
 
 
 @pytest.mark.parametrize(
-    "names", [dict(title="Show details"), dict(title="×", help="Close"), dict(title="Align left"), dict(title="Circle")]
+    "names",
+    [dict(title="Show details"), dict(title="×", help="Close"), dict(title="Align left"), dict(title="Circle")]
+    + [dict(title=t) for t in ("10:30am", "2026-12-29", "MP3", "iCloud", "Day 5", "e-mail list", "7")],
 )
 def test_a_name_that_says_what_it_does_does_not_ask_after_text(monkeypatch, names):
     script = 'type #6 "sample note"\npress #5\n'

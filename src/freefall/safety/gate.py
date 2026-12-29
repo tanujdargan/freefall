@@ -2268,6 +2268,10 @@ class Verdict:
     # The user said yes to this line (finalize). Sent to the client as
     # `confirmed`: a client types into a password field only with it.
     confirmed: bool = False
+    # The target does not say what it does, and this task typed text or is
+    # about reaching someone, so the line may be the one that sends. Set
+    # whatever rule asked; the client gets it with the question.
+    may_send: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2309,7 +2313,7 @@ _NO_NAME = re.compile(
 # Words that name the picture or say it can be pressed, alone or together
 # ("Unlabelled button", "Paper plane", "Press this button", "arrow.up.circle.fill").
 _PICTURE_WORDS = frozenset(
-    "link icon button image img picture photo graphic logo symbol glyph svg png unlabeled unlabelled unnamed untitled "
+    "link icon button btn image img picture photo graphic logo symbol glyph svg png unlabeled unlabelled unnamed untitled "
     "arrow arrows plane airplane aeroplane paperplane envelope chevron caret press click tap here".split()
 )
 # Only with one of the above: "Left" and "Circle" alone do say something.
@@ -2322,6 +2326,14 @@ _PICTURE_DETAILS = frozenset(
 _SEND_PICTURE = re.compile(r"[✈🛩🛫🕊🚀✉📧📨📩📤📮➤➢➣➔➜➝➞➠➡→⇒⇨↑⇧⬆⏎↵↩▶►⮕\ue000-\uf8ff\ufe0e\ufe0f\u200d\s]+")
 # Pressing one changes a setting on the page, whatever its label.
 _TOGGLES = {"checkbox", "check box", "radiobutton", "radio button", "radio", "switch", "slider", "incrementor"}
+
+
+# A name written for code, never for a reader: "ember-1234", "react-aria:r3:",
+# "composer_action", "actionButton", "9f8e7d6c5b". Not "10:30am", "MP3" or "iCloud".
+_CODE_NAME = re.compile(
+    r"(?=\S*[a-z])(?:[a-z][a-z-]*[-:_.#]+[a-z]*\d[\w:-]*|\w*[a-z0-9]_[a-z0-9]\w*|"
+    r"[a-z]{2,}(?:[A-Z][a-z]+)+\d*|(?=[a-f-]*\d)[0-9a-f][0-9a-f-]{7,})"
+)
 
 
 def _names_a_picture(name: str) -> bool:
@@ -2338,6 +2350,7 @@ def _unclear(el: dict) -> bool:
     own = own_names(el)
     if any(_SEND_PICTURE.fullmatch(n) for n in own):
         return True
+    own = [n for n in own if not _CODE_NAME.fullmatch(n)]
     names = [n for n in (normalize(n).strip() for n in own) if not (_NO_NAME.fullmatch(n) or _names_a_picture(n))]
     if not names:
         return element_role(el) not in _TOGGLES
@@ -2345,6 +2358,10 @@ def _unclear(el: dict) -> bool:
 
 
 UNNAMED_AFTER_TEXT = "this may send what was typed: the control does not say what it does"
+
+
+def _reaches_out(context: str) -> bool:
+    return reaches_out(context.split("\nRecent:")[0])
 
 
 def _may_send(cmd: Command, els: Sequence[dict]) -> bool:
@@ -2717,7 +2734,7 @@ class SafetyGate:
             backend = f"{backend} (offline check returned no usable risk score)"
         elif decided is not None:
             score = max(score, decided)
-        if score is not None and not named and _may_send(cmd, els) and reaches_out(context.split("\nRecent:")[0]):
+        if score is not None and not named and _may_send(cmd, els) and _reaches_out(context):
             score = 1.0
         return score, ms, backend
 
@@ -2758,6 +2775,16 @@ class SafetyGate:
         `composed`: this task already typed into a field, so a press on
         something that does not say what it does may be the one that sends it.
         It asks however the task is worded and whatever the score."""
+        els = self._elements(cmd, targets) or ([_described(under) or {}] if under else [])
+        unclear = self.mode != "off" and _may_send(cmd, els) and (not els or any(_unclear(e) for e in els))
+        v = await self._assess(
+            cmd, frame, context, under, targets, held, allow_fast, app, screen, blind, composed and unclear
+        )
+        return replace(v, may_send=True) if unclear and (composed or _reaches_out(context)) else v
+
+    async def _assess(
+        self, cmd, frame, context, under, targets, held, allow_fast, app, screen, blind, may_send_text
+    ) -> Verdict:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2776,10 +2803,8 @@ class SafetyGate:
         if unread:
             allow_fast = False
         v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
-        if composed and v.action == "allow" and self.mode != "off":
-            els = self._elements(cmd, targets) or ([_described(under) or {}] if under else [])
-            if _may_send(cmd, els) and (not els or any(_unclear(e) for e in els)):
-                v = replace(v, action="confirm", reason=UNNAMED_AFTER_TEXT)
+        if may_send_text and v.action == "allow":
+            v = replace(v, action="confirm", reason=UNNAMED_AFTER_TEXT)
         if unread and v.action != "deny":
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
