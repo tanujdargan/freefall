@@ -1251,7 +1251,7 @@ class Brain:
         if self._secure_focus and v.action != "deny" and not v.force and presses_focus(cmd):
             if command_element(cmd) is None:
                 why = SECURE_FOCUS_REASON
-                return Verdict("confirm", why, v.risk, v.decision_ms, v.backend, force=True)
+                return Verdict("confirm", why, v.risk, v.decision_ms, v.backend, force=True, may_send=v.may_send)
         return v
 
     def reads_tables(self) -> bool:
@@ -2668,7 +2668,7 @@ class Brain:
             # It already always asks (credentials, a signature, a payment):
             # keep that reason first, it is the stronger one.
             return replace(v, action="confirm", reason=f"{v.reason}; {reason}")
-        return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=True)
+        return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=True, may_send=v.may_send)
 
     @staticmethod
     def _resends(verdict: Verdict) -> bool:

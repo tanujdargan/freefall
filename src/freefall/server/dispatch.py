@@ -5,6 +5,7 @@ import math
 import os
 import uuid
 from contextlib import suppress
+from dataclasses import replace
 from io import BytesIO
 
 from PIL import Image
@@ -190,12 +191,13 @@ class WireGate(SafetyGate):
             cmd_id=s.cmd_id,
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
+            may_send=verdict.may_send,
         )
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
-        v = self.ordered_verdict(cmd, v)
+        v = replace(self.ordered_verdict(cmd, v), may_send=v.may_send)
         s = self.s
         await s.emit(
             "computer.safety.finished",
