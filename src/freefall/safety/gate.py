@@ -2351,7 +2351,7 @@ def _unclear(el: dict) -> bool:
     own = own_names(el)
     if any(_SEND_PICTURE.fullmatch(n) for n in own):
         return True
-    own = [n for n in own if not _CODE_NAME.fullmatch(n)]
+    own = [n for n in own if len(n) > 80 or not _CODE_NAME.fullmatch(n)]
     names = [n for n in (normalize(n).strip() for n in own) if not (_NO_NAME.fullmatch(n) or _names_a_picture(n))]
     if not names:
         return element_role(el) not in _TOGGLES
