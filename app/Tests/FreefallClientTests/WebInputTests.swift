@@ -118,6 +118,12 @@ import Testing
         #expect(keys == ["space"] && presses == 1)
     }
 
+    /// Chrome answers "success" to a press on a plain card's text, which lists no press action.
+    @Test func onlyAnElementThatListsAPressTakesOne() {
+        #expect(!Executor.takesPress(["AXShowMenu", "AXScrollToVisible"]))
+        #expect(Executor.takesPress(["AXPress", "AXShowMenu"]))
+    }
+
     @Test func focusCountsOnlyOnceTheAppReportsIt() {
         let (ex, _) = executor()
         var asked = 0
