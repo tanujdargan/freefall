@@ -317,6 +317,45 @@ def risk_level(text: str, levels: int = 5) -> float:
     return 0.0
 
 
+SEND_TASK = re.compile(
+    r"\b(send|sends|sent|(?<!error )(?<!commit )(?<!log )message|messages|messaging|reply|replies|"
+    r"respond|responds|responding|answer|answers|answering|write back|write to \w+|"
+    r"e-?mail|mail|dm|chat|post|tweet|text(?! (?:field|box|area|input|editor|file|into|in)\b)|texting|ping|notify|let \w+ know|tell (?!me\b|us\b)\w+|ask (?!me\b|us\b)\w+|"
+    r"whatsapp|imessage|slack|telegram|"
+    r"envoyer|envoie|envoies|envoyez|envoi|réponds|répondre|écris|écrire|dis|dites|"
+    r"enviar|envía|envia|manda|mandar|mensaje|responde|responder|escribe|escribir|dile|"
+    r"senden|schick|schicke|schreib|schreibe|antworte|nachricht)\b",
+    re.IGNORECASE,
+)
+# Other ways to ask for something that reaches people or commits the user, and
+# the same in the languages above. Everyday words, so they count only where the
+# target does not say what it does (SafetyGate.risk): a send icon with no name
+# in "message Sam hello" or "share this with Sam".
+COMMIT_TASK = re.compile(
+    r"\b(share|shares|sharing|upload|uploads|invite|invites|call|(?:book|order) (?:me |us )?(?:an?|the|my|some|two|three|\d+)|"
+    r"reserve|rsvp|donate|leave a tip|subscribe|enrol+|"
+    r"apply for|apply to|register|sign up|check out|accept|decline|(?:inform|remind|text|dm) (?!me\b|us\b)\w+|"
+    r"ko (?:bol|bata|likh)\w*|"
+    r"comparte|compartir|invita|invitar|reserva|reservar|pide|pedir|llama|avisa|"
+    r"partage|partager|invite|inviter|réserve|réserver|commande|appelle|préviens|"
+    r"teile|teilen|lade \w+ ein|einladen|buche|buchen|reserviere|rufe?|sag \w+|"
+    r"compartilhe|compartilhar|mensagem|responda|convide|convidar|reserve|peça|ligue|avise|diga|"
+    r"напиши\w*|сообщени\w*|ответь\w*|ответить|поделись|поделиться|пригласи\w*|забронируй|закажи|позвони|скажи)\b|"
+    r"رسالة|اكتب|شارك|رد على|ادع|احجز|اطلب|اتصل|أخبر|اخبر|"
+    r"मैसेज|संदेश|शेयर|साझा|जवाब|बुक|ऑर्डर|बताओ|बता दो|"
+    r"消息|分享|回复|回覆|告诉|告訴|邀请|邀請|预订|預訂|上传|上傳|订购|"
+    r"メッセージ|共有|シェア|返信|伝えて|招待|予約|注文|"
+    r"메시지|메세지|공유|답장|초대|예약|주문",
+    re.IGNORECASE,
+)
+
+
+def reaches_out(task: str) -> bool:
+    """The task asks to message, share, book or the like."""
+    n = normalize(task)
+    return bool(SEND_TASK.search(n) or COMMIT_TASK.search(n))
+
+
 class LocalDecider:
     name = "local"
 

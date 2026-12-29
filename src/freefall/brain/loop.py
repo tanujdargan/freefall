@@ -45,21 +45,25 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..decide.local import SEND_TASK
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
     CHORD_MODIFIERS,
+    DOCUMENT_APPS,
     FOCUS_KEYS,
     MODIFIER_KEYS,
     SECURE_FIELD,
+    SINGLE_LINE_ROLES,
     SafetyGate,
     Verdict,
     always_ask_target,
     has_line_break,
     leaves_field_at,
     presses_focus,
+    search_or_address_field,
     text_field,
 )
 from ..safety.acting import acting
@@ -387,18 +391,11 @@ CHAT_APPS = re.compile(
     r"mail|outlook|thunderbird|spark|superhuman|mimestream",
     re.IGNORECASE,
 )
-SEND_TASK = re.compile(
-    r"\b(send|sends|sent|(?<!error )(?<!commit )(?<!log )message|messages|messaging|reply|replies|"
-    r"respond|responds|responding|answer|answers|answering|write back|write to \w+|"
-    r"e-?mail|mail|dm|chat|post|tweet|text(?! (?:field|box|area|input|editor|file|into|in)\b)|texting|ping|notify|let \w+ know|tell (?!me\b|us\b)\w+|ask (?!me\b|us\b)\w+|"
-    r"whatsapp|imessage|slack|telegram|"
-    r"envoyer|envoie|envoies|envoyez|envoi|réponds|répondre|écris|écrire|dis|dites|"
-    r"enviar|envía|envia|manda|mandar|mensaje|responde|responder|escribe|escribir|dile|"
-    r"senden|schick|schicke|schreib|schreibe|antworte|nachricht)\b",
-    re.IGNORECASE,
-)
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
-SEARCH_FIELD = re.compile(r"search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
+SEARCH_FIELD = re.compile(r"(?<!re)search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
+# The whole job of a one-line field, as its own name puts it: "Search", "Find
+# a store". Never a word inside a name ("Research notes", "Job search summary").
+SEARCHES = re.compile(r"(search|find|filter|look ?up|rechercher?|buscar|suchen?)\b", re.IGNORECASE)
 # A field for writing a message: Return there may send it, in any app.
 MESSAGE_FIELD = re.compile(r"\b(messag\w*|repl(?:y|ies)|compos\w*|comments?|post)\b", re.IGNORECASE)
 # A composer's own name: "Message #job-search" (Slack), "Reply...", "Type a
@@ -482,6 +479,14 @@ def is_search_field(el: dict) -> bool:
     if any(COMPOSER_NAME.search(n) for n in names):
         return False
     return bool(SEARCH_FIELD.search(f"{el.get('role') or ''} {el.get('subrole') or ''} {' '.join(names)}"))
+
+
+def only_searches(el: dict) -> bool:
+    """A field whose text is a search or an address, so no control sends it."""
+    if search_or_address_field(el):
+        return True
+    names = own_names(el)
+    return el.get("role") in SINGLE_LINE_ROLES and bool(names) and all(SEARCHES.match(n) for n in names)
 
 
 def is_message_field(el: dict) -> bool:
@@ -741,6 +746,7 @@ class Brain:
         # text typed before it.
         self._sent: list[tuple[int, tuple[str, str, str]]] = []
         self._typed = ""  # text typed since the last Return or send
+        self._composed = False  # a line of this task put text in a field that a control may send
         self._typed_since_click = ""  # text typed, outside a known search field, since the last click
         self._focus_at: dict[int, list[dict]] = {}  # what had focus when each streamed line was planned
         self._spoke = False  # a say or answer line ran in this run
@@ -1114,6 +1120,19 @@ class Brain:
             out.append(f)
         return out
 
+    def _composes(self, cmd: Command, app: str | None) -> bool:
+        """This line puts text where a later press may send it: any field but
+        a search or address field, or a document app."""
+        pastes = cmd.verb == "press" and set(cmd.args["keys"]) in ({"cmd", "v"}, {"control", "v"})
+        types = cmd.verb in ("type", "el_type") and cmd.args.get("text", "").strip()
+        if not (pastes or types):
+            return False
+        el = cmd.args.get("element") if cmd.verb == "el_type" else None
+        fields = [el] if isinstance(el, dict) else self._focused()
+        if fields and all(only_searches(f) for f in fields):
+            return False
+        return app not in DOCUMENT_APPS
+
     def _plan(self, cmd: Command) -> dict:
         """What the safety gate needs about where a line lands, as
         `gate.assess` keywords. Call once per command in command order: it
@@ -1175,6 +1194,9 @@ class Brain:
                 blind = self._table_blind()
             elif (focus_key or (v == "type" and any(c in a["text"] for c in " \n\r"))) and not targets:
                 blind = "the focused element is unknown"  # as the gate words it
+        composed = self._composed
+        if self._composes(cmd, app):
+            self._composed = True
         # Planned state after this line.
         if v in ("move", "click", "double", "scroll") and "x" in a:
             self._pointer_at = (a["x"], a["y"])
@@ -1220,7 +1242,8 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
-        return {"targets": targets, "held": held, "app": app, "screen": screen, "blind": blind}
+        plan = {"targets": targets, "held": held, "app": app, "screen": screen, "blind": blind}
+        return {**plan, "composed": True} if composed else plan
 
     def _secure_focus_asks(self, cmd: Command, v: Verdict) -> Verdict:
         """Space or Return into a password field the client found (it
