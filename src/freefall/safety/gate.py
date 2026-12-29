@@ -2306,8 +2306,27 @@ _NO_NAME = re.compile(
     r"bild|mehr|ícone|botão|imagem|mais)[\W\d_]*|[\W_]*",
     re.I,
 )
+# Words that name the picture or say it can be pressed, alone or together
+# ("Unlabelled button", "Paper plane", "Press this button", "arrow.up.circle.fill").
+_PICTURE_WORDS = frozenset(
+    "link icon button image img picture photo graphic logo symbol glyph svg png unlabeled unlabelled unnamed untitled "
+    "arrow arrows plane airplane aeroplane paperplane envelope chevron caret press click tap here".split()
+)
+# Only with one of the above: "Left" and "Circle" alone do say something.
+_PICTURE_DETAILS = frozenset(
+    "paper up upward upwards down downward right left forward circle square fill filled outline outlined solid bold "
+    "small large the a an this that on to me it of in with and no without label name ic fa fas far bi mdi".split()
+)
+# A lone picture that apps use for sending. Next to it another name of the
+# same control ("Show details") may be wrong, so it does not count.
+_SEND_PICTURE = re.compile(r"[✈🛩🛫🕊🚀✉📧📨📩📤📮➤➢➣➔➜➝➞➠➡→⇒⇨↑⇧⬆⏎↵↩▶►⮕\ue000-\uf8ff\ufe0e\ufe0f\u200d\s]+")
 # Pressing one changes a setting on the page, whatever its label.
 _TOGGLES = {"checkbox", "check box", "radiobutton", "radio button", "radio", "switch", "slider", "incrementor"}
+
+
+def _names_a_picture(name: str) -> bool:
+    words = {w for w in re.split(r"[\W\d_]+", name.lower()) if w}
+    return bool(words & _PICTURE_WORDS) and words <= _PICTURE_WORDS | _PICTURE_DETAILS
 
 
 def _unclear(el: dict) -> bool:
@@ -2316,7 +2335,10 @@ def _unclear(el: dict) -> bool:
     counts, since a page can make anything a button."""
     if text_field(el):
         return False
-    names = [n for n in (normalize(n).strip() for n in own_names(el)) if not _NO_NAME.fullmatch(n)]
+    own = own_names(el)
+    if any(_SEND_PICTURE.fullmatch(n) for n in own):
+        return True
+    names = [n for n in (normalize(n).strip() for n in own) if not (_NO_NAME.fullmatch(n) or _names_a_picture(n))]
     if not names:
         return element_role(el) not in _TOGGLES
     return any(FINISHES.match(n) for n in names)

@@ -56,6 +56,7 @@ from ..safety.gate import (
     FOCUS_KEYS,
     MODIFIER_KEYS,
     SECURE_FIELD,
+    SINGLE_LINE_ROLES,
     SafetyGate,
     Verdict,
     always_ask_target,
@@ -391,7 +392,10 @@ CHAT_APPS = re.compile(
     re.IGNORECASE,
 )
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
-SEARCH_FIELD = re.compile(r"search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
+SEARCH_FIELD = re.compile(r"(?<!re)search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
+# The whole job of a one-line field, as its own name puts it: "Search", "Find
+# a store". Never a word inside a name ("Research notes", "Job search summary").
+SEARCHES = re.compile(r"(search|find|filter|look ?up|rechercher?|buscar|suchen?)\b", re.IGNORECASE)
 # A field for writing a message: Return there may send it, in any app.
 MESSAGE_FIELD = re.compile(r"\b(messag\w*|repl(?:y|ies)|compos\w*|comments?|post)\b", re.IGNORECASE)
 # A composer's own name: "Message #job-search" (Slack), "Reply...", "Type a
@@ -475,6 +479,14 @@ def is_search_field(el: dict) -> bool:
     if any(COMPOSER_NAME.search(n) for n in names):
         return False
     return bool(SEARCH_FIELD.search(f"{el.get('role') or ''} {el.get('subrole') or ''} {' '.join(names)}"))
+
+
+def only_searches(el: dict) -> bool:
+    """A field whose text is a search or an address, so no control sends it."""
+    if search_or_address_field(el):
+        return True
+    names = own_names(el)
+    return el.get("role") in SINGLE_LINE_ROLES and bool(names) and all(SEARCHES.match(n) for n in names)
 
 
 def is_message_field(el: dict) -> bool:
@@ -1117,7 +1129,7 @@ class Brain:
             return False
         el = cmd.args.get("element") if cmd.verb == "el_type" else None
         fields = [el] if isinstance(el, dict) else self._focused()
-        if fields and all(is_search_field(f) or search_or_address_field(f) for f in fields):
+        if fields and all(only_searches(f) for f in fields):
             return False
         return app not in DOCUMENT_APPS
 

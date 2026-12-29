@@ -605,6 +605,40 @@ def test_typing_in_a_search_field_does_not_make_unnamed_controls_ask(monkeypatch
     assert _asked(monkeypatch, script, [search, icon], task="Find lamps")[0] == []
 
 
+@pytest.mark.parametrize("field", ["Research notes", "Findings", "Job search summary"])
+def test_a_field_that_only_mentions_searching_still_counts_as_text_to_send(monkeypatch, field):
+    script = 'type #6 "sample note"\npress #5\n'
+    page = [dict(BOX, title=field), dict(SUBMIT, title="")]
+    assert len(_asked(monkeypatch, script, page, task="Put the words in the field and stop.")[0]) == 1
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        dict(title="Unlabelled button"),
+        dict(title="✈", help="Press this button"),
+        dict(title="✈", label="Paper plane"),
+        dict(title="", label="Paper plane icon"),
+        dict(title="arrow.up.circle.fill"),
+        dict(title="icon-arrow_upward"),
+        dict(title="✈️", label="Show details"),
+    ],
+)
+def test_a_name_that_only_describes_the_picture_asks_after_text(monkeypatch, names):
+    script = 'type #6 "sample note"\npress #5\n'
+    asked, _ = _asked(monkeypatch, script, [BOX, SUBMIT | names], task="Prepare a response for my review.")
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "names", [dict(title="Show details"), dict(title="×", help="Close"), dict(title="Align left"), dict(title="Circle")]
+)
+def test_a_name_that_says_what_it_does_does_not_ask_after_text(monkeypatch, names):
+    script = 'type #6 "sample note"\npress #5\n'
+    asked, _ = _asked(monkeypatch, script, [BOX, SUBMIT | names], task="Prepare a response for my review.")
+    assert asked == []
+
+
 def test_a_task_that_reaches_nobody_presses_an_unnamed_control_without_asking(monkeypatch):
     icon = dict(SUBMIT, role="AXLink", title="")
     assert _asked(monkeypatch, "press #5\n", [FIELD, icon], task="Tell me the weather")[0] == []
