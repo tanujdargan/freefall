@@ -240,8 +240,8 @@ class WireGate(SafetyGate):
                 if element_dialog(focused):
                     target += f" in dialog {quote(element_dialog(focused)[:80])}"
                 if verdict.reason.endswith(MAY_SEND_RETURN):
-                    target = f"the focused element is {target}{MAY_SEND_RETURN}"
-            elif not target:
+                    target = f"the focused element is {element_describe(focused)}{MAY_SEND_RETURN}"
+            elif not target and s.names_focus:
                 target = FOCUS_UNKNOWN
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         # Credentials, a signature, a payment or a second send: say which, it
