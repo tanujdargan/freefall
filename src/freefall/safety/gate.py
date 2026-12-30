@@ -2348,14 +2348,18 @@ def _unclear(el: dict) -> bool:
     counts, since a page can make anything a button."""
     if text_field(el):
         return False
-    own = own_names(el)
-    if any(_SEND_PICTURE.fullmatch(n) for n in own):
+    if any(_SEND_PICTURE.fullmatch(n) for n in own_names(el)):
         return True
-    own = [n for n in own if len(n) > 80 or not _CODE_NAME.fullmatch(n)]
-    names = [n for n in (normalize(n).strip() for n in own) if not (_NO_NAME.fullmatch(n) or _names_a_picture(n))]
+    names = _telling_names(el)
     if not names:
         return element_role(el) not in _TOGGLES
     return any(FINISHES.match(n) for n in names)
+
+
+def _telling_names(el: dict) -> list[str]:
+    """The element's own names that are words: no symbol, picture or code name."""
+    own = [n for n in own_names(el) if len(n) > 80 or not _CODE_NAME.fullmatch(n)]
+    return [n for n in (normalize(n).strip() for n in own) if not (_NO_NAME.fullmatch(n) or _names_a_picture(n))]
 
 
 FOCUS_UNKNOWN = "the focused element is unknown"
@@ -2849,12 +2853,23 @@ class SafetyGate:
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
-            if not floor and is_focus_key(cmd):
-                # An icon-only control: its role and the page around it are
-                # all the score had to go by, so a low one says nothing.
-                bare = next((el for el in self._elements(cmd, targets) if _unclear(el) and not own_names(el)), None)
+            if not floor and presses_focus(cmd) and not command_element(cmd):
+                # No name, or only a symbol: its role and the page around it
+                # are all the score had to go by, so a low one says nothing.
+                # Typed text presses only what is surely a control: an editor
+                # may report itself as an unnamed group.
+                bare = next(
+                    (
+                        el
+                        for el in self._elements(cmd, targets)
+                        if _unclear(el)
+                        and not _telling_names(el)
+                        and (is_focus_key(cmd) or element_role(el) in ("button", "link"))
+                    ),
+                    None,
+                )
                 if bare is not None:
-                    floor = f"the focused element is an unlabeled {element_role(bare)}"
+                    floor = f"the focused element is {element_describe(bare)}, which does not say what it does"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
