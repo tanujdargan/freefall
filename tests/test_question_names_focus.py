@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from freefall.commands import parse_line
-from freefall.safety.gate import Verdict
+from freefall.decide.fake import FakeDecider
+from freefall.safety.gate import SafetyGate, Verdict
 from freefall.server import dispatch
 from freefall.server.dispatch import WireGate
 
@@ -74,6 +75,18 @@ def test_the_page_around_an_unlabeled_control_is_not_given_as_its_name():
     # Recorded live: an icon-only link was reported under the page's title.
     focus = report(role="AXLink", ancestor="Harbor photos")
     assert ask("press return", focus=focus) == "press return (unlabeled link)"
+
+
+@pytest.mark.parametrize("line", ["press return", "press space", "hold space", 'type " "'])
+@pytest.mark.parametrize(
+    "title, action", [("", "confirm"), ("★", "confirm"), ("btn-7", "confirm"), ("Harbor", "allow")]
+)
+def test_a_low_score_never_presses_an_unlabeled_focus(line, title, action):
+    # A neutral task, nothing typed before: only the missing name makes it ask.
+    link = {"role": "AXLink", "title": title, "ancestor": "Harbor photos"}
+    gate = SafetyGate(FakeDecider({"risk": 0}), live=True, confirm=None)
+    verdict = asyncio.run(gate.assess(parse_line(line), None, "Task: Open the Harbor photo", targets=[link]))
+    assert verdict.action == action
 
 
 def test_the_dialog_around_the_button_is_named():
