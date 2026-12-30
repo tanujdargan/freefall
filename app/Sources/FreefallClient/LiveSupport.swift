@@ -183,31 +183,37 @@ public enum AXSearch {
     }
 
     /// The focused element of the app AX may read (`app(target:bound:)`):
-    /// its role, name (title, description, placeholder, help, else its
-    /// nearest named ancestor) and the dialog around it. Never a value.
+    /// its role, own name (title, description, placeholder, help), without
+    /// one its nearest named ancestor, and the dialog around it. The ancestor
+    /// is never given as the name: in a browser it is often the page's title,
+    /// and a question would name the page instead of an unlabeled button.
+    /// Never a value.
     /// Call it off the main thread: an app that hangs answers late.
-    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String)? {
+    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, ancestor: String, context: String)? {
         guard let a else { return nil }
         let root = AXNode.application(pid: a.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
         guard let f = root.focused else { return nil }
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)
-        var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
+        let title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")
+        var ancestor = ""
         var context = ""
         var p = f.parent
         var depth = 0
         while let n = p, depth < 12, n.role != "AXApplication" {
             depth += 1
             let own = n.title.isEmpty ? n.label : n.title
-            if title.isEmpty, n.role != "AXWindow", !own.isEmpty { title = String(own.prefix(ElementContext.nameLimit)) }
+            if title.isEmpty, ancestor.isEmpty, n.role != "AXWindow", !own.isEmpty {
+                ancestor = String(own.prefix(ElementContext.nameLimit))
+            }
             if context.isEmpty, ElementContext.isDialog(role: n.role, subrole: n.subrole, title: own) {
                 context = dialogText(n, title: own)
             }
-            if !title.isEmpty && !context.isEmpty { break }
+            if !(title.isEmpty && ancestor.isEmpty) && !context.isEmpty { break }
             p = n.parent
         }
-        return (role, title, context)
+        return (role, title, ancestor, context)
     }
 
     /// The app's on-screen window rectangles in frame pixels (the same

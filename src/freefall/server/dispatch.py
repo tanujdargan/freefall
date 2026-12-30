@@ -146,12 +146,14 @@ def reported_focus(s) -> dict | None:
         # Older than the last focus move, or naming a command this
         # session never sent (c_999999999999): not a report to trust.
         return None
-    role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
+    role, title, ancestor, context = (_clean_text(f.get(k)) for k in ("role", "title", "ancestor", "context"))
     if not role:
         return None
     el = {"role": role[:64]}
     if title:
         el["title"] = title
+    elif ancestor:
+        el["ancestor"] = ancestor
     if context:
         el["dialog"] = context
     return el

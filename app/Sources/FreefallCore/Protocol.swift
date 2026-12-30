@@ -417,11 +417,14 @@ public struct ClientState: Codable, Equatable, Sendable {
         public init(x: Double, y: Double) { self.x = x; self.y = y }
     }
     /// The element with keyboard focus in the target app (the frontmost app
-    /// without a target): what Space or Return would press. `context` is the
-    /// title and text of the dialog around it. Never a field's value.
+    /// without a target): what Space or Return would press. `ancestor` is the
+    /// nearest named element around it when it has no name of its own,
+    /// `context` the title and text of the dialog around it. Never a field's
+    /// value.
     public struct Focus: Codable, Equatable, Sendable {
         public var role: String
         public var title: String
+        public var ancestor: String?
         public var context: String?
         /// cmd_id of the last command the client had run when it read this focus.
         public var after_cmd: String?
@@ -437,12 +440,14 @@ public struct ClientState: Codable, Equatable, Sendable {
     public var frames_held: String? = nil
     public var frames_held_since: Double? = nil
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
-                focusContext: String? = nil, focusAfterCmd: String? = nil) {
+                focusAncestor: String? = nil, focusContext: String? = nil, focusAfterCmd: String? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
-        let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
-        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
+        func said(_ s: String?) -> String? { s.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
+        self.ax_focus = axFocus.map {
+            Focus(role: $0.role, title: $0.title, ancestor: said(focusAncestor), context: said(focusContext), after_cmd: focusAfterCmd)
+        }
     }
 }
 

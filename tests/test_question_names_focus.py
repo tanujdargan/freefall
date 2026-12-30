@@ -70,6 +70,12 @@ def test_a_button_without_a_name_is_called_unlabeled():
     assert ask("press return", focus=report()) == "press return (unlabeled button)"
 
 
+def test_the_page_around_an_unlabeled_control_is_not_given_as_its_name():
+    # Recorded live: an icon-only link was reported under the page's title.
+    focus = report(role="AXLink", ancestor="Harbor photos")
+    assert ask("press return", focus=focus) == "press return (unlabeled link)"
+
+
 def test_the_dialog_around_the_button_is_named():
     focus = report("OK", context="Delete this report?")
     assert ask("press space", focus=focus) == 'press space (button "OK" in dialog "Delete this report?")'
