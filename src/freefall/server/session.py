@@ -303,6 +303,7 @@ class Session:
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
+        self.names_focus = False  # this client has named a focused element
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
         self.held = set()
@@ -834,6 +835,7 @@ class Session:
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
                 self.state.update(d)
+                self.names_focus = self.names_focus or isinstance(d.get("ax_focus"), dict)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
@@ -1236,6 +1238,7 @@ class Session:
             await self.publish_tasks()
 
     async def plan(self, b, t, routine=None):
+        started = self.clock.now()
         candidate = None
         try:
             await self.publish_tasks()
@@ -1262,10 +1265,20 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            # A client acknowledgement means the input ran, not that the app
+            # accepted it. A model outage can leave a submission unverified.
+            acted_before_failure = bool(
+                result.failed_model
+                and self.mode in ("background", "drive")
+                and self.acted
+                and self.acted[-1][0] >= started
+            )
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]
+            elif acted_before_failure:
+                self.remember(t, "Some steps ran before a model error. The result is unknown.")
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
@@ -1288,9 +1301,11 @@ class Session:
                 message = failure_message(result)
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
+                log(f"task {t.id} {result.status}: {message}")
+                if acted_before_failure:
+                    message = "Some steps ran. Check before retrying."
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
-                log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))

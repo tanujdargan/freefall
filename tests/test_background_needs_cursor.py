@@ -106,3 +106,42 @@ def test_cursor_mode_is_unchanged(monkeypatch):
 def test_a_declined_approval_is_not_blamed_on_the_page(monkeypatch):
     result, lines, _ = play(monkeypatch, [[CARD], [CARD], ["press down"]], {CARD: REFUSED, "press down": DECLINED})
     assert result.status == "stopped" and NEEDS_CURSOR not in failure_message(result)
+
+
+def test_a_page_that_refuses_every_click_ends_even_when_keys_move_the_focus(monkeypatch):
+    # Recorded live: cards that take no click, then keys on unrelated controls.
+    # Each key changed the screen, which used to count as another way that worked.
+    cards = ["click 20 20", "click 100 20", "click 20 90"]
+    turns = [[cards[0]], ["press shift+tab", "press down"], [cards[1]], ["press shift+tab"], [cards[2]], [TEXT]]
+    keys = ("press shift+tab", "press down")
+    result, lines, _ = play(monkeypatch, turns, dict.fromkeys(cards, REFUSED), moves=keys)
+    assert needs_cursor(result) and TEXT not in lines
+
+
+def test_refused_clicks_between_ones_that_work_do_not_add_up(monkeypatch):
+    cards = ["click 20 20", "click 100 20", "click 20 90"]
+    turns = [[cards[0]], [TEXT], [cards[1]], [TEXT, "press down"], [cards[2]], [TEXT], ['done "Opened it"']]
+    result, _, _ = play(monkeypatch, turns, dict.fromkeys(cards, REFUSED), moves=(TEXT,))
+    assert result.status == "done"
+
+
+def test_moving_the_focus_is_not_another_way_that_works(monkeypatch):
+    turns = [[CARD], [CARD], ["press tab"], ['done "Opened it"']]
+    result, _, _ = play(monkeypatch, turns, {CARD: REFUSED}, moves=("press tab",))
+    assert needs_cursor(result)
+
+
+def test_return_never_follows_an_unseen_tab_on_a_page_that_refused_a_click(monkeypatch):
+    # The recorded order: two refusals, then Tab and Return in one turn, onto the page's send button.
+    turns = [[CARD], [TEXT], ["press shift+tab", "press return", 'done "Opened it"'], ["press down"], [NEAR]]
+    result, lines, seen = play(
+        monkeypatch, turns, dict.fromkeys((CARD, TEXT, NEAR), REFUSED), moves=("press shift+tab", "press down")
+    )
+    assert "press return" not in lines and needs_cursor(result)
+    assert "you have not seen where" in seen[3][1]
+
+
+def test_tab_and_space_in_one_turn_still_run_where_clicks_work(monkeypatch):
+    turns = [[TEXT], ["press tab", "press space"], ['done "Ticked it"']]
+    asked = play(monkeypatch, turns, {"press space": DECLINED}, moves=(TEXT, "press tab"))
+    assert "you have not seen where" not in str(asked[2])
