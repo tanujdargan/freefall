@@ -453,6 +453,7 @@ import Testing
         }
         let poster = FailingPoster()
         let ex = Executor(mode: .drive, poster: poster)
+        ex.systemAlerts = { [] }  // not the alerts on this Mac's screen
         #expect(!ex.execute(.press(keys: ["cmd", "a"]), mapping: nil).ok)
         #expect(poster.sent.map(\.kind) == [.keyDown, .keyUp])
         #expect(ex.held.isEmpty)
