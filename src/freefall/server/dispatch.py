@@ -403,6 +403,9 @@ RECOVERY_HINTS = {
     '(type "text", not type #N); if it really needs focus, say so with say and ask the user to switch to Drive '
     "mode.",
 }
+# macOS is asking the user something where the line would have landed. The
+# client posted nothing, and only the user may answer it, so the task stops.
+SYSTEM_ALERT = "macOS is asking you something. Answer it, then try again."
 MAX_RECOVERIES = 5  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -596,7 +599,11 @@ class SessionBrain(Brain):
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
-                why = NEEDS_CURSOR if self._dead_end and error == "background_click" else "command failed or denied"
+                why = "command failed or denied"
+                if error == "system_alert":
+                    why = SYSTEM_ALERT
+                elif self._dead_end and error == "background_click":
+                    why = NEEDS_CURSOR
                 self.killswitch.trigger(timing.extra.get("stop_reason") or why)
         elif cmd.verb == "note":
             await s.publish_tasks()

@@ -94,6 +94,59 @@ public final class Executor {
         return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
     }
 
+    /// Where macOS is asking the user something right now (`SystemAlerts`).
+    /// A recording poster reaches no screen, so it has none. Replaceable in tests.
+    public lazy var systemAlerts: () -> [CGRect] = { [unowned self] in
+        guard !(self.poster is RecordingPoster),
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return [] }
+        return SystemAlerts.rects(info) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    }
+
+    /// Whether a process is one of those that ask for macOS. Replaceable in tests.
+    public var asksForSystem: (pid_t) -> Bool = { pid in
+        let app = NSRunningApplication(processIdentifier: pid)
+        return SystemAlerts.matches(bundleID: app?.bundleIdentifier, name: app?.executableURL?.lastPathComponent ?? app?.localizedName)
+    }
+
+    /// Input that would reach a question macOS asks the user: refused before
+    /// anything is posted, and the task stops until the user has answered it.
+    public static let systemAlertRefused = "system_alert"
+
+    /// Whether `events` would answer a system alert: a press or scroll inside
+    /// one, in any mode, or keys sent to the system while one is up, since it
+    /// can hold the keyboard without its app being in front. Letting go of a
+    /// held button or key in place is never refused.
+    func reachesSystemAlert(_ events: [OSEvent], keysTo target: PostTarget) -> Bool {
+        var points: [CGPoint] = [], keys = false
+        for e in events {
+            switch e.kind {
+            case .mouseDown, .scroll:
+                if let x = e.x, let y = e.y {
+                    points.append(CGPoint(x: x, y: y))
+                } else {
+                    let p = pointerLocation()
+                    points.append(CGPoint(x: p.x, y: p.y))
+                    if let lastPoint { points.append(lastPoint) }
+                }
+            case .mouseUp:
+                if let x = e.x, let y = e.y { points.append(CGPoint(x: x, y: y)) }
+            case .keyDown, .unicode: keys = true
+            default: break
+            }
+        }
+        var keysToSystem = false
+        if keys {
+            switch target {
+            case .system: keysToSystem = true
+            case .process(let pid): if asksForSystem(pid) { return true }
+            }
+        }
+        guard keysToSystem || !points.isEmpty else { return false }
+        let alerts = systemAlerts()
+        return (keysToSystem && !alerts.isEmpty) || points.contains { p in alerts.contains { $0.contains(p) } }
+    }
+
     /// The windows a HID click can land on, front to back, from
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
     /// floating panels, banners, the Dock, menus and popovers count like any
@@ -318,6 +371,13 @@ public final class Executor {
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
+        // Checked before Accessibility presses anything too. `postAll` looks
+        // again at each event, since an alert can open while a line runs.
+        if mode == .drive && reachesSystemAlert(planned, keysTo: .system)
+            || mode == .background && reachesSystemAlert(planned.filter { !Self.isKey($0) }, keysTo: .system) {
+            releaseAll()
+            return ExecOutcome(ok: false, error: Self.systemAlertRefused, via: "none", planned: planned, cursor: cursor)
+        }
         switch mode {
         case .guide:
             // Only guide-safe commands get here, and they plan no input
@@ -411,7 +471,9 @@ public final class Executor {
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
-                try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
+                let to = Self.isKey(e) ? keysTo ?? target : target
+                if e.kind != .mouseUp, reachesSystemAlert([e], keysTo: to) { throw RefusedKeys(message: Self.systemAlertRefused) }
+                try poster.post(e, to: to)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                 // Track only events actually posted, including partial chords and drags.
@@ -453,6 +515,7 @@ public final class Executor {
         }
 
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        if asksForSystem(pid) { return fail(Self.systemAlertRefused) }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
@@ -1121,6 +1184,7 @@ public final class Executor {
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
         }
+        if asksForSystem(pid) { return fail(Self.systemAlertRefused) }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
