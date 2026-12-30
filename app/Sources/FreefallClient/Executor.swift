@@ -95,11 +95,12 @@ public final class Executor {
     }
 
     /// Where macOS is asking the user something right now (`SystemAlerts`).
-    /// A recording poster reaches no screen, so it has none. Replaceable in tests.
+    /// Everywhere when the window list cannot be read. A recording poster
+    /// reaches no screen, so it has none. Replaceable in tests.
     public lazy var systemAlerts: () -> [CGRect] = { [unowned self] in
-        guard !(self.poster is RecordingPoster),
-              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return [] }
+        if self.poster is RecordingPoster { return [] }
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return [.infinite] }
         return SystemAlerts.rects(info) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
     }
 
@@ -526,6 +527,9 @@ public final class Executor {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         let app = AXNode.application(pid: pid)
+        // A password view can sit inside the app's own window, drawn by the
+        // system's process: its elements name that process.
+        if planned.contains(where: Self.isKey), let f = app.focused, asksForSystem(f.pid) { return fail(Self.systemAlertRefused) }
 
         // AX first.
         switch preferAX ? cmd : .wait(ms: 0) {
@@ -670,6 +674,9 @@ public final class Executor {
         var node: AXNode? = hit
         for _ in 0..<(web ? 8 : 4) {
             guard let n = node, n.role != "AXWebArea" else { break }
+            if asksForSystem(n.pid) {
+                return ExecOutcome(ok: false, error: Self.systemAlertRefused, via: "none", planned: planned, cursor: cursor)
+            }
             if n.isText {
                 let t = clock.now()
                 guard focusField(n) else {

@@ -67,6 +67,14 @@ import Testing
         #expect(!e.reachesSystemAlert([OSEvent(.keyUp, key: "return"), OSEvent(.mouseUp)], keysTo: .process(42)))
     }
 
+    @Test func aPromptInsideAnAppsWindowIsNotPressed() throws {
+        let (e, poster) = executor(.background, alerts: [])
+        let node = AXNode.application(pid: 1)  // never acted on, only its pid is read
+        e.asksForSystem = { $0 == 1 }
+        let out = try #require(e.axClick(node, planned: [], cursor: .zero))
+        #expect(!out.ok && out.error == Executor.systemAlertRefused && poster.log.isEmpty)
+    }
+
     @Test func findsAlertsByBundleOrProcessName() {
         #expect(SystemAlerts.matches(bundleID: "com.apple.UserNotificationCenter", name: nil))
         #expect(SystemAlerts.matches(bundleID: "com.apple.accessibility.universalAccessAuthWarn", name: nil))
