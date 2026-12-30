@@ -1236,6 +1236,7 @@ class Session:
             await self.publish_tasks()
 
     async def plan(self, b, t, routine=None):
+        started = self.clock.now()
         candidate = None
         try:
             await self.publish_tasks()
@@ -1262,10 +1263,20 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            # A client acknowledgement means the input ran, not that the app
+            # accepted it. A model outage can leave a submission unverified.
+            acted_before_failure = bool(
+                result.failed_model
+                and self.mode in ("background", "drive")
+                and self.acted
+                and self.acted[-1][0] >= started
+            )
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]
+            elif acted_before_failure:
+                self.remember(t, "Some steps ran before a model error. The result is unknown.")
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
@@ -1288,9 +1299,11 @@ class Session:
                 message = failure_message(result)
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
+                log(f"task {t.id} {result.status}: {message}")
+                if acted_before_failure:
+                    message = "Some steps ran. Check before retrying."
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
-                log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
