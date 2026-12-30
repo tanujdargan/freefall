@@ -155,6 +155,8 @@ pub struct AxFocus {
     pub role: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_cmd: Option<String>,

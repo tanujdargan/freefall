@@ -181,7 +181,7 @@ public final class ClientSession {
     public var microphoneOpen: (() -> Bool)?
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
-    var lastFocus: (role: String, title: String, context: String)?
+    var lastFocus: (role: String, title: String, ancestor: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
@@ -1033,7 +1033,7 @@ public final class ClientSession {
         }
         let focus = lastFocus
         var s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
-                            axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
+                            axFocus: focus.map { ($0.role, $0.title) }, focusAncestor: focus?.ancestor, focusContext: focus?.context,
                             focusAfterCmd: lastFocusAfter)
         // Its bundle id under the same rule, and only while keys go to it:
         // the safety gate lets Return in a text area run only in a short list
