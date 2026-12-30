@@ -2857,13 +2857,15 @@ class SafetyGate:
                 # No name, or only a symbol: its role and the page around it
                 # are all the score had to go by, so a low one says nothing.
                 # Typed text presses only what is surely a control: an editor
-                # may report itself as an unnamed group.
+                # may report itself as an unnamed group. Text fields and
+                # documents have their own rule below.
                 bare = next(
                     (
                         el
                         for el in self._elements(cmd, targets)
                         if _unclear(el)
                         and not _telling_names(el)
+                        and el.get("role") not in TEXT_INPUT_ROLES
                         and (is_focus_key(cmd) or element_role(el) in ("button", "link"))
                     ),
                     None,
