@@ -19,6 +19,7 @@ import pytest
 
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
+from freefall.providers.base import ProviderError
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
@@ -40,6 +41,8 @@ def planner(monkeypatch, turns, seen):
         async def stream(self, messages, *a, **kw):
             seen.append((messages[0].content, messages[-1].content))
             for line in turns[min(len(seen), len(turns)) - 1]:
+                if isinstance(line, Exception):
+                    raise line
                 yield line + "\n"
 
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
@@ -262,6 +265,60 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
     # Like the memory, the earlier tasks reach the model but not the run log (--runs-dir).
     earlier = [h for h in hints["all"] if HISTORY_START in h]
     assert len(earlier) == 1 and earlier[0] in hints["private"]
+
+
+def test_a_model_failure_after_a_click_warns_the_user_and_the_next_turn(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], [ProviderError("the planner returned no text")], ['done "checked"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "memory.set", text="Remember tasks")
+            await send(ws, "input.text.append", text="Submit the form")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            error = await until(ws, "error")
+            stopped = await until(ws, "task.updated", state="stopped")
+            assert error["message"] == "Some steps ran. Check before retrying."
+            assert stopped["notes"] == [error["message"]]
+            await until(ws, "computer.label.updated", label="Listening")
+            await run_tasks(ws, s, ["Did it work?"])
+
+    asyncio.run(run())
+    assert "Some steps ran before a model error. The result is unknown." in seen[-1][1].split(HISTORY_START)[1]
+
+
+def test_a_click_in_an_earlier_task_does_not_hide_the_model_error(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [["click 10 10"], ['done "clicked"'], [ProviderError("the planner returned no text")]], [])
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="Click the button")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+            await until(ws, "computer.label.updated", label="Listening")
+            await send(ws, "input.text.append", text="Inspect the result")
+            error = await until(ws, "error")
+            assert "the planner returned no text" in error["message"]
+
+    asyncio.run(run())
+
+
+def test_a_simulated_click_does_not_hide_the_model_error(monkeypatch):
+    planner(monkeypatch, [["click 10 10"], [ProviderError("the planner returned no text")]], [])
+
+    async def run():
+        async with client("dry-run") as (ws, s):
+            await send(ws, "input.text.append", text="Test the form")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            error = await until(ws, "error")
+            assert "the planner returned no text" in error["message"]
+
+    asyncio.run(run())
 
 
 def test_earlier_tasks_are_kept_only_while_memory_is_on(monkeypatch):
