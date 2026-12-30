@@ -1,8 +1,10 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import replace
@@ -15,11 +17,24 @@ from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import NEEDS_CURSOR, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    element_describe,
+    element_dialog,
+    element_role,
+    own_names,
+    parse_line,
+    quote,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import FOCUS_UNKNOWN, MAY_SEND_RETURN, MODIFIER_KEYS, SafetyGate, _unside, is_focus_key
 from ..tasks.routines import Recording
 
 
@@ -120,6 +135,44 @@ def _reported_name(name: str) -> str:
     return _unside(normalize_key(k) or k)
 
 
+def reported_focus(s) -> dict | None:
+    """The client's last `ax_focus` as an element, when it was read after the
+    last line that moved focus; None otherwise. Untrusted app text."""
+    f = s.state.get("ax_focus")
+    if not isinstance(f, dict):
+        return None
+    after = _cmd_serial(f.get("after_cmd"))
+    if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
+        # Older than the last focus move, or naming a command this
+        # session never sent (c_999999999999): not a report to trust.
+        return None
+    role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
+    if not role:
+        return None
+    el = {"role": role[:64]}
+    if title:
+        el["title"] = title
+    if context:
+        el["dialog"] = context
+    return el
+
+
+async def focus_to_name(s) -> dict | None:
+    """The focused element, for a question about Space or Return. Asked right
+    after a Tab, the report is still on its way: wait for it, at most
+    FOCUS_NAME_WAIT_S after the move. The client reports only changes, so a
+    report read since the move stands once FOCUS_REPORT_LAG_S has passed. A
+    client that never named a focus is not waited for."""
+    moved = getattr(s, "focus_moved_t", 0.0)
+    while True:
+        now = time.monotonic()
+        if now >= moved + FOCUS_REPORT_LAG_S and (el := reported_focus(s)):
+            return el
+        if not getattr(s, "names_focus", False) or now >= moved + FOCUS_NAME_WAIT_S:
+            return None
+        await asyncio.sleep(0.05)
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -178,10 +231,22 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
+        if is_focus_key(cmd):
+            # Space and Return press whatever has focus, whatever made the
+            # line ask: say what that is, or that nobody could read it.
+            focused = await focus_to_name(s)
+            if focused is not None:
+                target = element_describe(focused) if own_names(focused) else f"unlabeled {element_role(focused)}"
+                if element_dialog(focused):
+                    target += f" in dialog {quote(element_dialog(focused)[:80])}"
+                if verdict.reason.endswith(MAY_SEND_RETURN):
+                    target = f"the focused element is {target}{MAY_SEND_RETURN}"
+            elif not target:
+                target = FOCUS_UNKNOWN
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         # Credentials, a signature, a payment or a second send: say which, it
         # asks even with confirmations off.
-        if verdict.force and verdict.reason != target:
+        if verdict.force and verdict.reason != target and not verdict.reason.startswith("the focused element"):
             what += f" ({verdict.reason})"
         approved = await s.request(
             key,
@@ -390,7 +455,8 @@ RECOVERY_HINTS = {
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "background_click": "the page takes no click there in Background mode, so nothing was clicked. Use the page's "
-    "elements listed this turn (press #N), or the keyboard; if neither works, say so with say.",
+    "elements listed this turn (press #N). Press Return or Space only when you can see that what you need has "
+    "focus, never to find out what has it. If neither works, say so with say.",
     "focus_unverified": "that field did not take keyboard focus, so nothing was typed. Use type #N on its element, or "
     "try once more on the new screenshot.",
     "replacement_unverified": "the field did not take the new text. Look at the screenshot for what it holds now "
@@ -408,6 +474,7 @@ RECOVERY_HINTS = {
 SYSTEM_ALERT = "macOS is asking you something. Answer it, then try again."
 MAX_RECOVERIES = 5  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+FOCUS_NAME_WAIT_S = 2.5  # a question about Space or Return waits this long after a focus move for its name
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -506,23 +573,7 @@ class SessionBrain(Brain):
         s = self.executor.s
         if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
             return None
-        f = s.state.get("ax_focus")
-        if not isinstance(f, dict):
-            return None
-        after = _cmd_serial(f.get("after_cmd"))
-        if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
-            # Older than the last focus move, or naming a command this
-            # session never sent (c_999999999999): not a report to trust.
-            return None
-        role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
-        if not role:
-            return None
-        el = {"role": role[:64]}
-        if title:
-            el["title"] = title
-        if context:
-            el["dialog"] = context
-        return el
+        return reported_focus(s)
 
     async def _start_cmd(self, cmd, frame):
         s = self.executor.s

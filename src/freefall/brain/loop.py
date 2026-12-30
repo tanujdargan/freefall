@@ -127,6 +127,7 @@ REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
 # Background: what the user reads when a page takes none of its clicks.
 NEEDS_CURSOR = "this page needs Cursor mode"
+CLICKS_REFUSED_LIMIT = 3  # refused this often with no click working in between: the page takes none
 SAME_POINT_PX = 24  # a second click this near the first is the same try
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
@@ -191,6 +192,12 @@ def moves_focus(cmd: Command) -> bool:
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+
+
+def moves_focus_only(cmd: Command) -> bool:
+    """Tab or `focus #N`: the ring it draws changes the screen, but nothing
+    was opened or done."""
+    return cmd.verb == "el_focus" or (cmd.verb == "press" and set(cmd.args["keys"]) <= {"tab", "shift"})
 
 
 def keeps_app(
@@ -734,6 +741,7 @@ class Brain:
         self._dead: list[list] = []  # [target, tries]
         self._dead_end = False  # a target was given up and nothing has worked since
         self._dead_tries = 0  # lines skipped because their target was given up
+        self._clicks_refused = 0  # clicks the page refused in a row, wherever they were (`_no_effect`)
         self._unverified = False  # the last action that ran: the app did not confirm it
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
         self._turn_typed = False  # this turn has a type line among its actions (type, write, type #N)
@@ -1915,6 +1923,7 @@ class Brain:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             if res.error.split(":")[0] == "background_click":
+                self._clicks_refused += 1
                 self._no_effect(cmd)
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
@@ -2506,7 +2515,7 @@ class Brain:
             self._log("target_given_up", line=cmd.raw, turn=self._turn_no)
             self.feedback.append(
                 f"{cmd.as_written} did nothing twice, so it will not be sent again. Use another way: a different "
-                "listed element, or the keyboard. If there is none, say that this page needs Cursor mode. "
+                "listed element, or a key when you can see what has focus. If there is none, say that this page needs Cursor mode. "
                 "Do not write done."
             )
 
@@ -2705,6 +2714,8 @@ class Brain:
         more after every copy (public #1313)."""
         acts = self._turn_actions
         self._retyped = False
+        if self._clicks_refused >= CLICKS_REFUSED_LIMIT:
+            return self._end_needs_cursor(result)
         if self._dead_end and self._dead_tries and (self._dead_tries > 1 or len(self._repeat_blocked) == len(acts)):
             return self._end_needs_cursor(result)
         if not acts:
@@ -2878,8 +2889,10 @@ class Brain:
             elif self._last_mutating_cmd is not None:
                 if tried := self._tries(self._last_mutating_cmd):
                     self._dead.remove(tried)  # it does something now
-                if not self._unverified:
+                if not self._unverified and not moves_focus_only(self._last_mutating_cmd):
                     self._dead_end = False  # another way worked
+                    if self._last_mutating_cmd.verb in ("click", "double", "el_press", "el_type", "type"):
+                        self._clicks_refused = 0
             self._last_mutating_cmd = None
         return no_change
 

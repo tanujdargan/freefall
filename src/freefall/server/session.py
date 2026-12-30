@@ -303,6 +303,7 @@ class Session:
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
+        self.names_focus = False  # this client has named a focused element
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
         self.held = set()
@@ -834,6 +835,7 @@ class Session:
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
                 self.state.update(d)
+                self.names_focus = self.names_focus or isinstance(d.get("ax_focus"), dict)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])

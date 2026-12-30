@@ -2358,6 +2358,8 @@ def _unclear(el: dict) -> bool:
     return any(FINISHES.match(n) for n in names)
 
 
+FOCUS_UNKNOWN = "the focused element is unknown"
+MAY_SEND_RETURN = ", where Return may send"
 UNNAMED_AFTER_TEXT = "this may send what was typed: the control does not say what it does"
 
 
@@ -2859,7 +2861,7 @@ class SafetyGate:
                 field = next((el for el in self._elements(cmd, targets) if return_may_send(el, editor)), None)
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
-                    floor = f"the focused element is {element_describe(field)}, where Return may send"
+                    floor = f"the focused element is {element_describe(field)}{MAY_SEND_RETURN}"
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
