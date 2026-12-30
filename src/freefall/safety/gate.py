@@ -2849,6 +2849,12 @@ class SafetyGate:
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
+            if not floor and is_focus_key(cmd):
+                # An icon-only control: its role and the page around it are
+                # all the score had to go by, so a low one says nothing.
+                bare = next((el for el in self._elements(cmd, targets) if _unclear(el) and not own_names(el)), None)
+                if bare is not None:
+                    floor = f"the focused element is an unlabeled {element_role(bare)}"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
