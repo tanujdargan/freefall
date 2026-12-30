@@ -54,6 +54,7 @@ from ..safety.gate import (
     CHORD_MODIFIERS,
     DOCUMENT_APPS,
     FOCUS_KEYS,
+    is_focus_key,
     MODIFIER_KEYS,
     SECURE_FIELD,
     SINGLE_LINE_ROLES,
@@ -741,6 +742,7 @@ class Brain:
         self._dead: list[list] = []  # [target, tries]
         self._dead_end = False  # a target was given up and nothing has worked since
         self._dead_tries = 0  # lines skipped because their target was given up
+        self._tabbed = False  # this turn pressed Tab, and nothing since put the focus on a named place
         self._clicks_refused = 0  # clicks the page refused in a row, wherever they were (`_no_effect`)
         self._unverified = False  # the last action that ran: the app did not confirm it
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
@@ -899,7 +901,7 @@ class Brain:
         if (
             self.cfg.background
             and not self._releasing
-            and (self._refused_turn or global_shortcut(cmd, self.cfg.platform))
+            and (self._refused_turn or global_shortcut(cmd, self.cfg.platform) or self._presses_unseen(cmd))
         ):
             return True
         if (
@@ -911,6 +913,12 @@ class Brain:
         if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+
+    def _presses_unseen(self, cmd: Command) -> bool:
+        """Background, on a page that just refused a click: Return or Space
+        right after a Tab of the same turn. The model has not seen where the
+        Tab went, so it would press whatever control took the focus."""
+        return bool(self._clicks_refused and self._tabbed) and is_focus_key(cmd)
 
     def _lets_go(self, cmd: Command) -> bool:
         """A release that lets go of something: any key, or the mouse while it is held."""
@@ -968,6 +976,17 @@ class Brain:
                     )
                     self.print(f"  REFUSED {cmd.raw}: private mode")
                     self._log("private_refused", line=cmd.raw)
+                    self._finish_timing(timing)
+                    return
+                if self._presses_unseen(cmd):
+                    self.confirmed.append(f"{cmd.as_written} (refused: focus not seen)")
+                    self.feedback.append(
+                        f"{cmd.as_written} was not run: Tab moved the focus and you have not seen where. Look at the "
+                        "screenshot first. If what the task needs does not have the focus, say that this page needs "
+                        "Cursor mode. The rest of that turn was skipped."
+                    )
+                    self.print(f"  REFUSED {cmd.raw}: focus not seen")
+                    self._log("unseen_focus_refused", line=cmd.raw)
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
@@ -1864,6 +1883,7 @@ class Brain:
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
+            self._tabbed = cmd.verb == "press" and (self._tabbed or "tab" in cmd.args["keys"])
             self._note_focus_moved()
             if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
                 # Focus may have left the password field (or Return sent it).
@@ -3167,7 +3187,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
-            self._inspected = self._showed = self._refused_turn = False
+            self._inspected = self._showed = self._refused_turn = self._tabbed = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()

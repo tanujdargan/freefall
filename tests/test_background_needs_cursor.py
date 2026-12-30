@@ -129,3 +129,19 @@ def test_moving_the_focus_is_not_another_way_that_works(monkeypatch):
     turns = [[CARD], [CARD], ["press tab"], ['done "Opened it"']]
     result, _, _ = play(monkeypatch, turns, {CARD: REFUSED}, moves=("press tab",))
     assert needs_cursor(result)
+
+
+def test_return_never_follows_an_unseen_tab_on_a_page_that_refused_a_click(monkeypatch):
+    # The recorded order: two refusals, then Tab and Return in one turn, onto the page's send button.
+    turns = [[CARD], [TEXT], ["press shift+tab", "press return", 'done "Opened it"'], ["press down"], [NEAR]]
+    result, lines, seen = play(
+        monkeypatch, turns, dict.fromkeys((CARD, TEXT, NEAR), REFUSED), moves=("press shift+tab", "press down")
+    )
+    assert "press return" not in lines and needs_cursor(result)
+    assert "you have not seen where" in seen[3][1]
+
+
+def test_tab_and_space_in_one_turn_still_run_where_clicks_work(monkeypatch):
+    turns = [[TEXT], ["press tab", "press space"], ['done "Ticked it"']]
+    asked = play(monkeypatch, turns, {"press space": DECLINED}, moves=(TEXT, "press tab"))
+    assert "you have not seen where" not in str(asked[2])
