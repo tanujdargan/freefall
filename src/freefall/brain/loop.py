@@ -76,7 +76,7 @@ from ..typed_text import remember as remember_typed
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
-from .effect import CHOICE_ROLES, MAX_CHOICES, EffectChecker, already_in_front, asked_to_open, switches_tab
+from .effect import MAX_TABS, TAB_ROLES, EffectChecker, already_in_front, asked_to_open, switches_tab
 from .effect import Verdict as EffectVerdict
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
@@ -622,7 +622,6 @@ class Brain:
         # Closing words held until the checker has judged the task: (turn, line).
         self._closing: list[tuple[int, Command]] = []
         self._looks: dict[tuple, asyncio.Task] = {}  # lines that need a second look -> why not, or None
-        self._missing = False  # what the task names is not there, as far as the checker saw
         self._blocked_turns = 0  # turns refused since then, whatever ran in between
         self._blocked = False  # it is not there or nobody could tell: no action but looking around
         # (reason, brain time the hold was reported) while the client holds
@@ -3168,15 +3167,18 @@ class Brain:
             if verdict is None and asked and not self._ran_action:
                 verdict = EffectVerdict("no_claim")
         if verdict is not None and (
-            verdict.answer == "wrong" or (self._missing and verdict.answer == "shown" and self._ran_action)
+            verdict.answer == "wrong" or (self._blocked and verdict.answer == "shown" and self._ran_action)
         ):
             # Undoing it would be another guess: the user is told instead.
             self._closing = []
-            result.status, result.summary = "wrong_target", summary
-            result.error = "something else was used in place of what the task named"
+            if verdict.answer == "wrong":
+                result.status, result.error = "wrong_target", "something else was used in place of what the task named"
+            else:
+                result.status, result.error = "not_found", "the tab the task names was never found"
+            result.summary = summary
             return True
         if verdict is not None and verdict.answer in ("shown", "no_claim"):
-            result.missing = self._missing
+            result.missing = self._blocked
             await self._tell_closing_words()
             result.status = "asked" if asked or verdict.answer == "no_claim" else "done"
             result.summary = summary
@@ -3205,8 +3207,8 @@ class Brain:
 
     def _second_look(self, cmd: Command, frame: Frame) -> asyncio.Task | None:
         """The question a line must pass before it runs, or None: does the
-        task need this app, folder or link; is this the tab or option it
-        means? Asked once per run and line, while the line waits for the gate."""
+        task need this app, folder or link; is this the tab it means?
+        Asked once per run and line, while the line waits for the gate."""
         if self.checker is None:
             return None
         if cmd.verb == "open":
@@ -3214,27 +3216,29 @@ class Brain:
             key, opens = ("open", target.lower()), sum(k[0] == "open" for k in self._looks)
             ask = lambda: self._may_open(target, frame, opens)  # noqa: E731
         else:
-            choice = self._choice(cmd)
+            choice = self._tab_choice(cmd)
             if choice is None:
                 return None
-            item, items = choice
-            line = cmd.as_written if item is None else "choose this item"
-            key = ("choice", line, str(item), str(items))
-            ask = lambda: self._right_choice(line, item, items, frame)  # noqa: E731
+            tab, tabs = choice
+            line = cmd.as_written if tab is None else "switch to this tab"
+            # A cut-off list proves nothing about a tab it lacks.
+            complete = bool(tabs) and not self.table.truncated and len(tabs) < MAX_TABS
+            key = ("tab", line, str(tab), str(tabs), complete)
+            ask = lambda: self._right_tab(line, tab, tabs, complete, frame)  # noqa: E731
         if key not in self._looks or self._looks[key].cancelled():  # a turn that ended while it was asked
             self._looks[key] = asyncio.create_task(ask())
         return self._looks[key]
 
-    def _choice(self, cmd: Command) -> tuple[dict | None, list[dict]] | None:
-        """(the tab or option this line chooses, every one there is); the
-        first is None for a shortcut. None: the line chooses none."""
-        every = [el for el in (self.table.elements.values() if self.table else ()) if el["role"] in CHOICE_ROLES]
+    def _tab_choice(self, cmd: Command) -> tuple[dict | None, list[dict]] | None:
+        """(the tab this line switches to, every tab listed); the first is
+        None for a shortcut. None: the line switches to none."""
+        every = [el for el in (self.table.elements.values() if self.table else ()) if el["role"] in TAB_ROLES]
         every.sort(key=lambda el: (el["y"], el["x"]))  # "the second tab" counts as the eye does
-        items = [
+        tabs = [
             {"place": n, "title": element_name(el), "selected": el.get("value") == "1"} for n, el in enumerate(every, 1)
         ]
         if cmd.verb == "press":
-            return (None, items[:MAX_CHOICES]) if switches_tab(cmd.args["keys"]) else None
+            return (None, tabs[:MAX_TABS]) if switches_tab(cmd.args["keys"]) else None
         el = None
         if cmd.verb in ("el_press", "el_focus"):
             el = cmd.args.get("element")
@@ -3242,13 +3246,13 @@ class Brain:
             x, y = cmd.args["x"], cmd.args["y"]
             el = self._hit(x, y)
             if el is None or el.get("role") not in ACTIONABLE:
-                # A tab's own label can be the smallest thing under the point; its Close button is no choice.
+                # The tab's own label can be the smallest thing under the point; its Close button is no choice.
                 on = [e for e in every if e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]]
                 el = on[0] if on else None
-        if not isinstance(el, dict) or el.get("role") not in CHOICE_ROLES:
+        if not isinstance(el, dict) or el.get("role") not in TAB_ROLES:
             return None
-        item = next((i for i, e in zip(items, every) if e is el or e == el), {"title": element_name(el)})
-        return item, items[:MAX_CHOICES]
+        tab = next((i for i, e in zip(tabs, every) if e is el or e == el), {"title": element_name(el)})
+        return tab, tabs[:MAX_TABS]
 
     async def _may_open(self, target: str, frame: Frame, asked_before: int) -> str | None:
         """Why this must not open, or None when it may."""
@@ -3271,35 +3275,35 @@ class Brain:
             "there, ask the user with say."
         )
 
-    async def _right_choice(self, line: str, item: dict | None, items: list[dict], frame: Frame) -> str | None:
-        """Why this tab or option must not be chosen, or None when it is the one."""
+    async def _right_tab(
+        self, line: str, tab: dict | None, tabs: list[dict], complete: bool, frame: Frame
+    ) -> str | None:
+        """Why this tab must not be chosen, or None when it is the one."""
         verdict = await self._checked(
-            "choice",
-            self.checker.right_choice(
-                task=self.task, line=line, item=item, items=items, earlier=self._earlier(), now=frame
+            "tab",
+            self.checker.right_tab(
+                task=self.task,
+                line=line,
+                tab=tab,
+                tabs=tabs,
+                complete=complete,
+                earlier=self._earlier(),
+                now=frame,
             ),
         )
         answer = verdict.answer if verdict is not None else ""
-        if answer not in ("other", "not_named"):
+        if answer != "other":
             # Not there, or not known to be: nothing else is touched until the right one is found.
-            self._missing, self._blocked = answer == "missing", answer != "intended"
+            self._blocked = answer != "intended"
         if answer == "intended":
             self._blocked_turns = 0
             return None
-        if answer == "missing":
-            return (
-                "what the task names is not among the tabs or options listed. Do not choose another one in its "
-                "place. If you cannot see it anywhere, tell the user with say that you could not find it, and stop."
-            )
-        if answer == "not_named":
-            return (
-                "the user did not say which option to choose. Leave it as it is, do the rest, and say what is missing."
-            )
         if answer == "other":
-            return (
-                "it is not the one the task means. Choose the one it names, or say with say that you could not find it."
-            )
-        return "it could not be confirmed as the one the task means. Ask the user with say which one they want."
+            return "the task means another tab. Choose the one it names, or say with say that you could not find it."
+        return (
+            "it could not be confirmed as the tab the task means. Do not choose another one in its place. If you "
+            "cannot see the right one anywhere, tell the user with say that you could not find it, and stop."
+        )
 
     def _earlier(self) -> str:
         return "\n".join(self.private_hints)[-2000:]

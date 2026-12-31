@@ -42,6 +42,7 @@ def run_task(
     mode="background",
     decider="local",
     elements=(),
+    truncated=False,
     approve=(True,),
 ):
     """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
@@ -66,7 +67,7 @@ def run_task(
             s.cfg.provider, s.cfg.decider = "openrouter:test/planner", decider
             s.cfg.app_response_timeout_s = 0.05
             if elements:
-                table = dict(table="t1", frame_seq=1, frame=[128, 96], elements=[*elements])
+                table = dict(table="t1", frame_seq=1, frame=[128, 96], elements=[*elements], truncated=truncated)
                 await send(ws, "ax.elements", **table)
                 await until_true(lambda: s.elements.latest is not None)
             await send(ws, "input.text.append", text=text)
@@ -224,8 +225,8 @@ def test_a_reply_that_cannot_be_read_is_asked_for_once_more():
 
 
 TABS = [
-    dict(n=1, role="AXRadioButton", title="Lighthouse", value="1", x=0, y=0, w=40, h=10),
-    dict(n=2, role="AXRadioButton", title="Honey bee", value="0", x=40, y=0, w=40, h=10),
+    dict(n=1, role="AXTab", title="Lighthouse", value="1", x=0, y=0, w=40, h=10),
+    dict(n=2, role="AXTab", title="Honey bee", value="0", x=40, y=0, w=40, h=10),
     dict(n=3, role="AXButton", title="Close", x=72, y=2, w=6, h=6),
     dict(n=4, role="AXStaticText", title="Honey bee", x=44, y=2, w=20, h=6),
 ]
@@ -242,12 +243,13 @@ def test_a_missing_tab_is_not_replaced_by_another_and_is_no_success(monkeypatch,
     assert lines == [f'say "{GONE}"'] and end["state"] == "stopped"
     assert [e["text"] for e in told(events, "say")] == [GONE] and told(events, "error") == []
     facts = checker.asked[0][0]
-    assert [(i["place"], i["title"], i["selected"]) for i in facts["items"]] == [
+    assert [(i["place"], i["title"], i["selected"]) for i in facts["tabs"]] == [
         (1, "Lighthouse", True),
         (2, "Honey bee", False),
     ]
-    assert facts["item"] == ("unknown" if "+" in line else facts["items"][1])
-    assert "not among the tabs" in prompts[1]
+    assert facts["tab"] == ("unknown" if "+" in line else facts["tabs"][1])
+    assert facts["list_is_complete"] is True
+    assert "could not be confirmed as the tab" in prompts[1]
 
 
 @pytest.mark.parametrize("verdict", ["missing", "unclear", ProviderError("down")])
@@ -276,19 +278,27 @@ def test_the_right_tab_is_pressed_after_a_wrong_or_missing_one(monkeypatch):
         assert lines[0] == "press #2" and end["state"] == "done"
 
 
-def test_an_option_the_user_did_not_name_is_left_alone_and_the_rest_goes_on(monkeypatch):
-    turns = [["press #2"], ["scroll 10 50 0 50", 'type "Ada"', 'done "Filled in, but no option was given"']]
-    lines, _, prompts, end = run_task(
-        monkeypatch, turns, Checker("not_named", "shown"), text="fill in this form for Ada", elements=TABS
-    )
-    assert "press #2" not in lines and 'type "Ada"' in lines and end["state"] == "done"
-    assert "did not say which option" in prompts[1]
+def test_a_radio_button_on_a_page_is_no_tab(monkeypatch):
+    # Live, a long page's radio buttons were listed and the tabs were cut.
+    page = [dict(TABS[1], role="AXRadioButton", title="Small")]
+    checker = Checker("shown")
+    lines, *_ = run_task(monkeypatch, [["press #2", 'done "Small"']], checker, text="small text", elements=page)
+    assert lines[0] == "press #2" and all("tabs" not in facts for facts, _ in checker.asked)
+
+
+@pytest.mark.parametrize("listed", [TABS, TABS[2:]])
+def test_a_list_that_was_cut_or_has_no_tabs_is_not_called_complete(monkeypatch, listed):
+    checker = Checker("unclear", "no_claim")
+    turns = [["press cmd+2"], [f'say "{GONE}"']]
+    lines, _, _, end = run_task(monkeypatch, turns, checker, text=ZEBRA, elements=listed, truncated=listed is TABS)
+    assert checker.asked[0][0]["list_is_complete"] is False
+    assert lines == [f'say "{GONE}"'] and end["state"] == "stopped"
 
 
 def test_a_tabs_close_button_is_not_a_choice_of_tab(monkeypatch):
     checker = Checker("shown")
     run_task(monkeypatch, [["click 75 5", 'done "Closed"']], checker, text="close the honey bee tab", elements=TABS)
-    assert all("items" not in facts for facts, _ in checker.asked)
+    assert all("tabs" not in facts for facts, _ in checker.asked)
 
 
 def test_using_something_else_is_a_failure_even_when_the_words_admit_it(monkeypatch):
