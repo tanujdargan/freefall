@@ -391,6 +391,7 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self.partial_scroll = False  # the instant scroll that runs is by less than a page
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
@@ -1363,6 +1364,8 @@ class Session:
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
+        "background_scroll_partial": "this page only scrolls a full page at a time in Background mode",
+        "background_scroll": "click an empty part of the page, then try again",
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
@@ -1374,6 +1377,7 @@ class Session:
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unconfirmed": "tried to scroll, but could not confirm that anything moved.",
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
@@ -1415,7 +1419,11 @@ class Session:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
-                await b.raw(lines)
+                self.partial_scroll = intent.partial
+                try:
+                    await b.raw(lines)
+                finally:
+                    self.partial_scroll = False
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
@@ -1423,11 +1431,13 @@ class Session:
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    moved = await b.screen_moved()
+                    # Any change on screen moves a frame (a video, a caret): it is no
+                    # proof when the client did not see the content move.
+                    moved = None if b.unconfirmed else await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
-                status = "no_change" if moved is False else "unchecked"
+                status = "no_change" if moved is False else "unconfirmed" if b.unconfirmed else "unchecked"
                 why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])

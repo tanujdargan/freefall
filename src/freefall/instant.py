@@ -177,6 +177,11 @@ class Intent:
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
 
+    @property
+    def partial(self) -> bool:
+        """The user asked to scroll by less than a page."""
+        return 0 < abs(self.pages) < 1 or self.scale < 1
+
 
 def _quoted(s: str) -> str | None:
     s = s.strip()

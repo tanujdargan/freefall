@@ -1457,7 +1457,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
+            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true, partial: cmd.partial == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)

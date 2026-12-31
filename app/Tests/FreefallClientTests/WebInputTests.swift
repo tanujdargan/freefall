@@ -42,6 +42,54 @@ import Testing
         return (ex, poster)
     }
 
+    @Test func aScrollCountsOnlyWhenTheContentMoved() {
+        let still = CGPoint(x: 10, y: 80), down = CGSize(width: 0, height: 500), before = [still, CGPoint(x: 10, y: 300), nil]
+        func marks(_ now: [CGPoint?]) -> [() -> CGPoint?] { now.map { p in { p } } }
+        #expect(Executor.moved(marks([still, CGPoint(x: 10, y: 120), nil]), from: before, by: down))  // a header that stays is no "no"
+        #expect(!Executor.moved(marks(before), from: before, by: down))
+        #expect(!Executor.moved(marks([still, CGPoint(x: 10, y: 400), nil]), from: before, by: down))  // the other way
+        #expect(!Executor.moved(marks([nil, nil, still]), from: before, by: down))  // unreadable is no proof
+    }
+
+    @Test func aPageScrollIsOneKeyToThePageItselfOrNothing() {
+        let cases: [(CGFloat, Bool, [String])] = [(800, true, ["pagedown"]), (-800, true, ["pageup"]), (490, true, ["pagedown"]),
+                                                  (800, false, [])]
+        for (dy, focused, expected) in cases {
+            for lands in [true, false] {
+                let (ex, poster) = executor()
+                ex.scrollSettleTimeout = 0
+                var did: [String] = [], y: CGFloat = 0
+                let page = Executor.WebPage(focused: { focused },
+                                            key: { did.append($0); if lands { y -= dy }; return true },
+                                            marks: [{ CGPoint(x: 0, y: y) }])
+                let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [])
+                #expect(did == expected && out.ok == !expected.isEmpty && poster.log.isEmpty)
+                #expect(out.error == (expected.isEmpty ? "background_scroll" : nil))
+                #expect(out.observed["scrolled"] == (out.ok ? "page" : nil))
+                #expect(out.observed["unverified"] == (out.ok && !lands ? "true" : nil))
+            }
+        }
+        let (ex, _) = executor()
+        ex.scrollSettleTimeout = 0
+        var keys = 0
+        let page = Executor.WebPage(focused: { true }, key: { _ in keys += 1; return true })
+        // "A little", "a little more" and "half a page" never become a whole page.
+        for (dy, partial) in [(120, false), (180, false), (-353, true)] {
+            let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), partial: partial, marks: [])
+            #expect(out.error == "background_scroll_partial" && keys == 0)
+        }
+        #expect(ex.scrollPage(page, by: CGSize(width: 800, height: 0), marks: []).error == "background_scroll")
+        #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: [{ nil }]).observed["unverified"] == "true")
+    }
+
+    @Test func aPageIsWatchedByContentThatHoldsThePointAskedAbout() {
+        let view = CGRect(x: 0, y: 100, width: 100, height: 1000)
+        let line = CGRect(x: 40, y: 580, width: 20, height: 40)  // the middle point is on it
+        let found = Executor.contentInView(view, same: ==) { q in line.contains(q) ? ("line", line) : ("page", view) }
+        #expect(found == ["line"])
+        #expect(Executor.contentInView(view, same: ==) { _ in ("old", CGRect(x: 0, y: 0, width: 100, height: 5)) }.isEmpty)
+    }
+
     @Test func fillingAOneLineFieldReplacesWhatItHeld() {
         let (ex, _) = executor()
         for start in ["1", "2", "", "12 old words"] {
