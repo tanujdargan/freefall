@@ -551,6 +551,11 @@ def test_named_controls_and_form_fields_do_not_ask_whatever_the_task(monkeypatch
         dict(PLANE, n=7, role="AXButton", title="Show details", x=94, w=14),
         dict(PLANE, n=8, role="AXTextField", x=112, w=14),
     ]
+
+    async def intended(*_, **__):
+        return Verdict("intended")
+
+    monkeypatch.setattr(EffectChecker, "right_choice", intended)  # the safety gate is what is tested here
     script = "".join(f"press #{i}\n" for i in range(2, 9)) + 'type #8 "Ada"\n'
     asked, ran = _asked(monkeypatch, script, page, task=task)
     assert asked == [] and len(ran) == 8

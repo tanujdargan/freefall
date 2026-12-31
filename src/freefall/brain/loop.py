@@ -3280,7 +3280,7 @@ class Brain:
             ),
         )
         answer = verdict.answer if verdict is not None else ""
-        if answer != "other":
+        if answer not in ("other", "not_named"):
             # Not there, or not known to be: nothing else is touched until the right one is found.
             self._missing, self._blocked = answer == "missing", answer != "intended"
         if answer == "intended":
@@ -3290,6 +3290,10 @@ class Brain:
             return (
                 "what the task names is not among the tabs or options listed. Do not choose another one in its "
                 "place. If you cannot see it anywhere, tell the user with say that you could not find it, and stop."
+            )
+        if answer == "not_named":
+            return (
+                "the user did not say which option to choose. Leave it as it is, do the rest, and say what is missing."
             )
         if answer == "other":
             return (

@@ -67,10 +67,11 @@ verdict, one of:
 - "intended": the task means this item, even if it is selected already, or plainly needs it as a step without naming another.
 - "other": the task means another item that is there.
 - "missing": the task names an item, and neither the items nor the screenshot show it.
+- "not_named": the item is an option on a form or settings page, never a tab, and the task does not say which option to choose.
 - "unclear": you cannot tell."""
 
 _ANSWERS = {
-    "choice": frozenset({"intended", "other", "missing", "unclear"}),
+    "choice": frozenset({"intended", "other", "missing", "not_named", "unclear"}),
     "effect": frozenset({"shown", "not_shown", "wrong", "unclear", "no_claim"}),
     "open": frozenset({"needed", "not_needed", "unclear"}),
 }

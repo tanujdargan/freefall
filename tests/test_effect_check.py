@@ -276,6 +276,15 @@ def test_the_right_tab_is_pressed_after_a_wrong_or_missing_one(monkeypatch):
         assert lines[0] == "press #2" and end["state"] == "done"
 
 
+def test_an_option_the_user_did_not_name_is_left_alone_and_the_rest_goes_on(monkeypatch):
+    turns = [["press #2"], ["scroll 10 50 0 50", 'type "Ada"', 'done "Filled in, but no option was given"']]
+    lines, _, prompts, end = run_task(
+        monkeypatch, turns, Checker("not_named", "shown"), text="fill in this form for Ada", elements=TABS
+    )
+    assert "press #2" not in lines and 'type "Ada"' in lines and end["state"] == "done"
+    assert "did not say which option" in prompts[1]
+
+
 def test_a_tabs_close_button_is_not_a_choice_of_tab(monkeypatch):
     checker = Checker("shown")
     run_task(monkeypatch, [["click 75 5", 'done "Closed"']], checker, text="close the honey bee tab", elements=TABS)
