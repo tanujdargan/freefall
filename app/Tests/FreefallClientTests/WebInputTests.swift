@@ -115,7 +115,7 @@ import Testing
     }
 
     @Test func aScrollStartsFromTextInTheMiddleColumn() {
-        let p = CGPoint(x: 5, y: 500), text = CGRect(x: 40, y: 540, width: 20, height: 20)
+        let p = CGPoint(x: 5, y: 500), text = CGRect(x: 40, y: 565, width: 20, height: 20)
         func pick(_ hit: (CGPoint) -> (String, Bool, CGRect?)?) -> String? { Executor.textInView(view, near: p, hit: hit) }
         #expect(pick { q in text.contains(q) ? ("text", true, text) : ("page", false, view) } == nil)  // no point falls on it
         let line = CGRect(x: 40, y: 590, width: 20, height: 40)

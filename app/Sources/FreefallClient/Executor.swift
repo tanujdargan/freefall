@@ -686,7 +686,7 @@ public final class Executor {
                            guard let start, let there = Self.beyond(view, down: dy > 0, from: start, in: web, Self.pageTree) else { return false }
                            return there.perform("AXScrollToVisible")
                        },
-                       marks: start.map { n in [{ n.frame?.origin }] } ?? [])
+                       marks: start.map { n -> [() -> CGPoint?] in [{ n.frame?.origin }] } ?? [])
     }
 
     /// Something in the middle column to start from: a sidebar can stay in
