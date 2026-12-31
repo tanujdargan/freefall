@@ -111,6 +111,9 @@ class ElementTable:
     height: int
     elements: dict[int, dict]
     truncated: bool = False
+    # Every tab of the app's windows is listed, even if other elements were
+    # cut. None: the client did not say.
+    tabs_complete: bool | None = None
     t: float = field(default_factory=time.monotonic)
 
     def get(self, n: int) -> dict | None:
@@ -217,7 +220,9 @@ def parse_table(data: dict) -> ElementTable:
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
+    tabs = data.get("tabs_complete")
+    tabs = tabs and not capped if isinstance(tabs, bool) else None
+    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped, tabs_complete=tabs)
 
 
 class ElementStore:

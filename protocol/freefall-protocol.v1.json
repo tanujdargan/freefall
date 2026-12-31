@@ -368,6 +368,7 @@
         "frame": {"$ref": "#/$defs/Size"},
         "elements": {"type": "array", "maxItems": 150, "items": {"$ref": "#/$defs/AXElement"}},
         "truncated": {"type": "boolean"},
+        "tabs_complete": {"type": "boolean", "description": "Every tab of the app's windows is listed, even when other elements were cut. Left out when no tab is listed and by older clients."},
         "unchanged": {"type": "boolean"}
       },
       "examples": [{"table": "t1", "frame_seq": 17, "frame": [1280, 800], "elements": [{"n": 1, "role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}]}]

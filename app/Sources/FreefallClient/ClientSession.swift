@@ -889,7 +889,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], everyTab: Bool)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     var startedTask: String?
@@ -919,14 +919,14 @@ public final class ClientSession {
             let app = target == nil ? acting.flatMap { NSRunningApplication(processIdentifier: $0) }
                                     : AXSearch.app(target: target, bound: bound)
             let shown = target == nil ? app.map { ElementReader.Shown(pid: $0.processIdentifier, hidePasswordManagers: hidesManagers, behind: behind) } : nil
-            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping, shown: shown)
+            let (entries, truncated, everyTab) = ElementReader.table(of: app, mapping: mapping, shown: shown)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, everyTab: everyTab)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -935,17 +935,18 @@ public final class ClientSession {
         }
     }
 
-    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
+    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool, everyTab: Bool) {
         guard connection.isOpen else { return }
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
+        if let last = lastTable, last.size == size, last.everyTab == everyTab, ElementOrdering.sameTable(last.entries, entries) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size)
+        lastTable = (id, entries, size, everyTab)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+                                              truncated: truncated ? true : nil,
+                                              tabsComplete: entries.contains { $0.info.role == "AXTab" } ? everyTab : nil))
     }
 
     /// The label the overlay shows for the brain's `label`. "Listening" is

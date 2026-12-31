@@ -9,7 +9,14 @@ import json
 
 import pytest
 
-from freefall.brain.effect import EffectChecker, already_in_front, asked_to_open, read_verdict, switches_tab
+from freefall.brain.effect import (
+    EffectChecker,
+    already_in_front,
+    asked_to_open,
+    read_verdict,
+    said_by_user,
+    switches_tab,
+)
 from freefall.providers.base import ProviderError
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import UNVERIFIED, WRONG_TARGET
@@ -31,6 +38,9 @@ class Checker(FakeProvider):
         verdict = self.verdicts[min(len(self.asked), len(self.verdicts)) - 1]
         if isinstance(verdict, Exception):
             raise verdict
+        if isinstance(verdict, dict):
+            yield json.dumps(verdict)
+            return
         yield json.dumps({"seen": "the first tab", "verdict": verdict})
 
 
@@ -45,6 +55,7 @@ def run_task(
     truncated=False,
     approve=(True,),
     reply=None,
+    tabs_complete=None,
 ):
     """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
     `approve`: the user's answers to approval questions, in order (the last one again);
@@ -70,6 +81,8 @@ def run_task(
             s.cfg.app_response_timeout_s = 0.05
             if elements:
                 table = dict(table="t1", frame_seq=1, frame=[128, 96], elements=[*elements], truncated=truncated)
+                if tabs_complete is not None:
+                    table["tabs_complete"] = tabs_complete
                 await send(ws, "ax.elements", **table)
                 await until_true(lambda: s.elements.latest is not None)
             await send(ws, "input.text.append", text=text)
@@ -298,6 +311,46 @@ def test_a_list_that_was_cut_or_has_no_tabs_is_not_called_complete(monkeypatch, 
     assert lines == [f'say "{GONE}"'] and end["state"] == "stopped"
 
 
+SEARCH = [*TABS, dict(n=5, role="AXButton", title="Search tabs", x=100, y=0, w=10, h=10)]
+SEARCHES = ["press cmd+shift+a", "press #5", "click 105 5"]
+
+
+@pytest.mark.parametrize("line", SEARCHES)
+def test_no_search_is_started_for_a_tab_the_whole_list_lacks(monkeypatch, line):
+    # A long page cut the table, but the client read every tab.
+    checker = Checker("missing", "no_claim")
+    turns = [[line, 'type "zebra"', "press return"], [f'say "{GONE}"']]
+    lines, events, prompts, end = run_task(
+        monkeypatch, turns, checker, text=ZEBRA, elements=SEARCH, truncated=True, tabs_complete=True
+    )
+    assert lines == [f'say "{GONE}"'] and end["state"] == "stopped"
+    assert told(events, "confirm.request") == [] and checker.asked[0][0]["list_is_complete"] is True
+    assert "more not listed, but every open tab is" in prompts[0]
+
+
+@pytest.mark.parametrize("verdict", ["intended", "other", "unclear"])
+def test_a_tab_search_runs_unless_the_tab_is_known_to_be_missing(monkeypatch, verdict):
+    turns = [[SEARCHES[0], 'done "Opened"']]
+    lines, *_ = run_task(monkeypatch, turns, Checker(verdict, "shown"), text="search my tabs", elements=SEARCH)
+    assert lines[0] == SEARCHES[0]
+
+
+@pytest.mark.parametrize("known", [None, False])
+def test_a_tab_search_is_not_judged_from_a_list_that_may_lack_tabs(monkeypatch, known):
+    checker = Checker("shown")
+    lines, _, prompts, _ = run_task(
+        monkeypatch,
+        [[SEARCHES[0], 'done "Opened"']],
+        checker,
+        text=ZEBRA,
+        elements=SEARCH,
+        truncated=known is None,
+        tabs_complete=known,
+    )
+    assert lines[0] == SEARCHES[0] and all("tabs" not in facts for facts, _ in checker.asked)
+    assert "every open tab is" not in prompts[0]
+
+
 def test_a_tabs_close_button_is_not_a_choice_of_tab(monkeypatch):
     checker = Checker("shown")
     run_task(monkeypatch, [["click 75 5", 'done "Closed"']], checker, text="close the honey bee tab", elements=TABS)
@@ -338,6 +391,71 @@ def test_a_line_break_nobody_asked_for_is_not_typed_nor_put_to_the_user(monkeypa
     assert ran == [*turn[:-1], 'type #1 "Bring a blanket."'] and end["state"] == "done"
     assert told(events, "confirm.request") == [] and "does not ask for a line break" in prompts[1]
     assert checker.asked[0][0]["task"] == NOTE
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        "asked",
+        {"words": "on a new line", "verdict": "asked"},
+        "unclear",
+        ProviderError("down"),
+    ],
+)
+@pytest.mark.parametrize("turn", [["press cmd+down", 'type "\\nBring a blanket."'], ["focus #1", "press return"]])
+def test_a_break_before_any_text_needs_the_users_own_words(monkeypatch, turn, verdict):
+    turns = [turn, ['type #1 "Bring a blanket."', 'done "Typed"']]
+    lines, events, _, _ = run_task(monkeypatch, turns, Checker(verdict, "shown"), text=NOTE, elements=NOTES)
+    assert turn[-1] not in lines and told(events, "confirm.request") == []
+
+
+@pytest.mark.parametrize("line", ['type "\\nBring a blanket."', "press return"])
+def test_a_line_break_the_user_asked_for_is_kept(monkeypatch, line):
+    asked = {"words": "On a new line", "verdict": "asked"}
+    text = "on a new line, type bring a blanket"
+    lines, events, _, _ = run_task(
+        monkeypatch, [[line], ['done "Typed"']], Checker(asked, "shown"), text=text, elements=NOTES
+    )
+    assert line in lines and len(told(events, "confirm.request")) == 1
+
+
+def test_whose_words_ask_for_a_break():
+    assert said_by_user("New  line", "Add it on a new line, please", "eggs")
+    assert not said_by_user("", "Add eggs", "eggs") and not said_by_user("new line", "Add eggs", "eggs")
+    assert not said_by_user("eggs.", "Add eggs", "\neggs")
+
+
+LINK = [
+    dict(n=1, role="AXLink", title="Nesting", x=0, y=20, w=40, h=10),
+    dict(n=2, role="AXStaticText", title="Nesting", x=2, y=22, w=20, h=6),
+    dict(n=3, role="AXLink", title="Feeding", x=0, y=40, w=40, h=10),
+    dict(n=4, role="AXButton", title="More", x=0, y=60, w=40, h=10),
+]
+
+
+@pytest.mark.parametrize("verdict", ["not_needed", "unclear", ProviderError("down")])
+@pytest.mark.parametrize("again", ["press #1", "click 10 25"])
+def test_a_link_that_ran_is_not_pressed_again_after_a_drawing(monkeypatch, again, verdict):
+    checker = Checker(verdict, verdict, "shown") if isinstance(verdict, Exception) else Checker(verdict, "shown")
+    turns = [["press #1"], ["box 0 20 40 30", again], ['done "Opened"']]
+    lines, _, prompts, end = run_task(monkeypatch, turns, checker, text="click Nesting", elements=LINK)
+    assert [line for line in lines if line.startswith(("press", "click"))] == ["press #1"]
+    assert end["state"] == "done" and len(prompts) == 3
+    assert checker.asked[0][0]["link"] == "Nesting" and len(checker.asked[0][1]) == 2
+
+
+def test_a_link_the_task_needs_again_is_pressed_again(monkeypatch):
+    turns = [["press #1"], ["box 0 20 40 30", "press #1", 'done "Opened"']]
+    lines, *_ = run_task(monkeypatch, turns, Checker("needed", "shown"), text="click Nesting twice", elements=LINK)
+    assert lines.count("press #1") == 2
+
+
+def test_other_links_and_buttons_are_pressed_without_a_question(monkeypatch):
+    checker = Checker("shown")
+    turns = [["press #1"], ["press #3"], ["press #4"], ["wait 0.1", "press #4", 'done "Opened"']]
+    lines, *_ = run_task(monkeypatch, turns, checker, text="click them", elements=LINK)
+    assert [line for line in lines if line.startswith("press")] == ["press #1", "press #3", "press #4", "press #4"]
+    assert len(checker.asked) == 1 and "closing_message" in checker.asked[0][0]
 
 
 @pytest.mark.parametrize("verdict", ["asked", "unclear", ProviderError("down")])
