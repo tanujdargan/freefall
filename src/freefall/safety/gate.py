@@ -2272,6 +2272,8 @@ class Verdict:
     # about reaching someone, so the line may be the one that sends. Set
     # whatever rule asked; the client gets it with the question.
     may_send: bool = False
+    # The question ran out of time: nobody said no.
+    expired: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -3007,7 +3009,7 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
                 v.confirmed = True
             else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                v.action, v.reason = "deny", v.reason + (" (not confirmed in time)" if v.expired else " (not confirmed)")
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

@@ -57,6 +57,7 @@ from ..safety.gate import (
     FOCUS_KEYS,
     is_focus_key,
     MODIFIER_KEYS,
+    MULTILINE_ROLES,
     SECURE_FIELD,
     SINGLE_LINE_ROLES,
     SafetyGate,
@@ -146,6 +147,7 @@ BACKGROUND_OPENED = (
 # frame only): the roles the Rust clients (Windows, Linux) report.
 REFUTED_LIMIT = 3  # endings the screen contradicts before the task stops as unverified
 MAX_OPEN_CHECKS = 4  # different apps or links one task may ask about; more are refused
+MAX_BREAK_CHECKS = 6  # Return and typed line breaks judged per run
 TEXT_ROLES = {
     "AXTextField",
     "AXTextArea",
@@ -622,6 +624,8 @@ class Brain:
         # Closing words held until the checker has judged the task: (turn, line).
         self._closing: list[tuple[int, Command]] = []
         self._looks: dict[tuple, asyncio.Task] = {}  # lines that need a second look -> why not, or None
+        self._breaks_checked = 0  # Return and line break lines judged in this run
+        self.unanswered = False  # an approval question ran out of time
         self._blocked_turns = 0  # turns refused since then, whatever ran in between
         self._blocked = False  # it is not there or nobody could tell: no action but looking around
         # (reason, brain time the hold was reported) while the client holds
@@ -1808,7 +1812,10 @@ class Brain:
                 self._planned_held.discard("mouse")  # the button never went down
             self._not_run(cmd)  # the planned focus never happened
             why = "not sent again: the user did not confirm a second send" if resend else f"{cmd.verb} denied"
-            if resend:
+            if verdict.expired:
+                self.unanswered = True
+                why = f"{cmd.verb} was not approved in time"
+            if resend or verdict.expired:
                 timing.extra["stop_reason"] = why  # the app's stop says so too
             self._stop_on_refused(cmd, why)  # after the let-go above, which a stop would skip
             return
@@ -2313,7 +2320,9 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                if await self._refused_look(cmd, timing, assessment):
+                if await self._refused_look(cmd, timing, assessment) or await self._refused_break(
+                    cmd, timing, assessment
+                ):
                     continue
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if self.killswitch.stopped or timing.extra.get("skipped"):
@@ -3319,6 +3328,56 @@ class Brain:
             why = "what the task names has not been found. Do nothing else: tell the user with say, and stop."
         if why is None:
             return False
+        self._refuse_line(cmd, timing, assessment, why)
+        return True
+
+    async def _refused_break(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
+        """True when this Return or typed line break was refused because the
+        task does not ask for one. Asked only where a stray one matters: the
+        user would have to approve it, or it lands in a text of several
+        lines. No clear answer changes nothing: the gate decides as before."""
+        if self.checker is None or self._breaks_checked >= MAX_BREAK_CHECKS or self._stopping() or self.refuses(cmd):
+            return False
+        focused = self._focus_at.get(id(cmd))
+        ret = self._return_send(cmd, self._focused() if focused is None else focused)
+        if ret is None:
+            return False
+        typed, fields = ret
+        if fields and all(only_searches(f) for f in fields):
+            return False
+        text = cmd.args.get("text", "")
+        multiline = any(f.get("role") in MULTILINE_ROLES for f in fields)
+        if not multiline and text == text.lstrip("\r\n"):
+            assessed = await assessment if assessment is not None else None
+            if assessed is None or assessed.action != "confirm":
+                return False
+        frame = self.ring.newest()
+        if frame is None or self._stopping():
+            return False
+        self._breaks_checked += 1
+        verdict = await self._checked(
+            "break",
+            self.checker.asked_for_break(
+                task=self.task,
+                line=cmd.as_written,
+                typed=self._typed[-200:],
+                field="; ".join(element_describe(f) for f in fields) or "unknown",
+                earlier=self._earlier(),
+                now=frame,
+            ),
+        )
+        if verdict is None or verdict.answer != "not_asked":
+            return False
+        self._refuse_line(
+            cmd,
+            timing,
+            assessment,
+            "the task does not ask for a line break or Return there. Put the cursor where the text belongs and "
+            "type only the user's text.",
+        )
+        return True
+
+    def _refuse_line(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None, why: str) -> None:
         self._turn_verbs.add(cmd.verb)
         self._not_run(cmd)
         if assessment is not None:
@@ -3331,7 +3390,6 @@ class Brain:
         self.print(f"  REFUSED {cmd.raw}: not what the task asks for")
         self._log("look_refused", verb=cmd.verb, turn=self._turn_no)
         self._finish_timing(timing)
-        return True
 
     def _interrupted_reasons(self) -> list[str]:
         """Why the pending interrupt was raised. A flag set without a reason

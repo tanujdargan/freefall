@@ -314,3 +314,58 @@ def test_shortcuts_that_change_tabs():
         assert switches_tab(keys), keys
     for keys in (["tab"], ["shift", "tab"], ["1"], ["cmd", "t"], ["cmd", "shift", "4"], ["cmd", "left"]):
         assert not switches_tab(keys), keys
+
+
+NOTE = "at the end of this document, type the words bring a blanket"
+NOTES = [
+    dict(n=1, role="AXTextArea", title="Notes", value="Pack a lunch.", x=0, y=0, w=90, h=60),
+    dict(n=2, role="AXSearchField", title="Search", x=0, y=70, w=90, h=10),
+]
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [['type "\\nBring a blanket."'], ["press return"], ['type #1 "Bring a blanket.\\n"'], ["focus #1", "press return"]],
+)
+def test_a_line_break_nobody_asked_for_is_not_typed_nor_put_to_the_user(monkeypatch, turn):
+    checker = Checker("not_asked", "shown")
+    turns = [turn, ['type #1 "Bring a blanket."', 'done "Typed"']]
+    lines, events, prompts, end = run_task(monkeypatch, turns, checker, text=NOTE, elements=NOTES)
+    ran = [line for line in lines if not line.startswith("done")]
+    assert ran == [*turn[:-1], 'type #1 "Bring a blanket."'] and end["state"] == "done"
+    assert told(events, "confirm.request") == [] and "does not ask for a line break" in prompts[1]
+    assert checker.asked[0][0]["task"] == NOTE
+
+
+@pytest.mark.parametrize("verdict", ["asked", "unclear", ProviderError("down")])
+def test_a_line_break_that_may_be_wanted_still_needs_the_users_yes(monkeypatch, verdict):
+    for approved in (True, False):
+        lines, events, _, _ = run_task(
+            monkeypatch,
+            [["press return"], ['done "ok"']],
+            Checker(verdict),
+            text="start a new line",
+            approve=(approved,),
+        )
+        assert len(told(events, "confirm.request")) == 1 and ("press return" in lines) is approved
+
+
+def test_return_in_a_search_field_is_not_judged(monkeypatch):
+    checker = Checker("shown")
+    run_task(monkeypatch, [['type #2 "tents\\n"', 'done "Searched"']], checker, text="search tents", elements=NOTES)
+    assert all("typed_before" not in facts for facts, _ in checker.asked)
+
+
+@pytest.mark.parametrize("answer, code", [(None, "no_answer"), (False, "stopped")])
+def test_a_question_that_ran_out_of_time_is_told_apart_from_a_no(monkeypatch, answer, code):
+    from freefall.server.session import Session
+
+    request = Session.request
+
+    async def quick(self, key, kind, timeout, **data):
+        return answer if kind == "confirm.request" else await request(self, key, kind, timeout, **data)
+
+    monkeypatch.setattr(Session, "request", quick)
+    lines, events, _, end = run_task(monkeypatch, [["press return"]], Checker("asked"), text="start a new line")
+    assert "press return" not in lines and end["state"] == "stopped"
+    assert [e["code"] for e in told(events, "error")] == [code]
