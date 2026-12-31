@@ -404,9 +404,12 @@ public struct DrawEvent: Codable, Equatable, Sendable {
 public struct ConfirmReply: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var approved: Bool
-    public init(confirmID: String, approved: Bool) {
+    /// The countdown ended and nobody answered. It still counts as a no.
+    public var expired: Bool?
+    public init(confirmID: String, approved: Bool, expired: Bool? = nil) {
         self.confirm_id = confirmID
         self.approved = approved
+        self.expired = expired
     }
 }
 

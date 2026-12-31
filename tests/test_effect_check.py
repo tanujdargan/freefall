@@ -44,9 +44,11 @@ def run_task(
     elements=(),
     truncated=False,
     approve=(True,),
+    reply=None,
 ):
     """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
-    `approve`: the user's answers to approval questions, in order (the last one again)."""
+    `approve`: the user's answers to approval questions, in order (the last one again);
+    `reply`: what else each answer carries."""
     as_brain_host(monkeypatch, "macos")
     prompts = []
 
@@ -85,6 +87,7 @@ def run_task(
                             "confirm.reply",
                             confirm_id=data["confirm_id"],
                             approved=approve[min(asked, len(approve) - 1)],
+                            **(reply or {}),
                         )
                         asked += 1
                     if event["type"] == "task.updated" and data.get("state") in ("done", "stopped", "asked"):
@@ -356,16 +359,11 @@ def test_return_in_a_search_field_is_not_judged(monkeypatch):
     assert all("typed_before" not in facts for facts, _ in checker.asked)
 
 
-@pytest.mark.parametrize("answer, code", [(None, "no_answer"), (False, "stopped")])
+@pytest.mark.parametrize("answer, code", [({"expired": True}, "no_answer"), ({}, "stopped")])
 def test_a_question_that_ran_out_of_time_is_told_apart_from_a_no(monkeypatch, answer, code):
-    from freefall.server.session import Session
-
-    request = Session.request
-
-    async def quick(self, key, kind, timeout, **data):
-        return answer if kind == "confirm.request" else await request(self, key, kind, timeout, **data)
-
-    monkeypatch.setattr(Session, "request", quick)
-    lines, events, _, end = run_task(monkeypatch, [["press return"]], Checker("asked"), text="start a new line")
+    turns = [["press return"]]
+    lines, events, _, end = run_task(
+        monkeypatch, turns, Checker("asked"), text="start a new line", approve=(False,), reply=answer
+    )
     assert "press return" not in lines and end["state"] == "stopped"
     assert [e["code"] for e in told(events, "error")] == [code]

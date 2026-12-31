@@ -853,7 +853,8 @@ class Session:
                         self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                    # None: nobody answered, as when `request` runs out of time.
+                    self.resolve(d["confirm_id"], None if d.get("expired") is True else d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
                 if d.get("scope") == "escape":
