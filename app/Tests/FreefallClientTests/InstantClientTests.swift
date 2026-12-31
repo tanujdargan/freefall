@@ -53,6 +53,17 @@ import Testing
         #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
     }
 
+    @Test func aLinkOpensInTheBrowserInFront() throws {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        let front = URL(fileURLWithPath: "/Applications/Front Browser.app")
+        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Default Browser.app") }
+        e.frontBrowser = { front }
+        let url = try #require(URL(string: "https://example.com"))
+        #expect(e.execute(.open(target: url.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.first?.0 == .link(url: url, browser: front))
+    }
+
     @Test func privateLinksRequireTheBoundBrowser() throws {
         let opens = Opens()
         let e = executor(.drive, target: "Test Browser", opens: opens)

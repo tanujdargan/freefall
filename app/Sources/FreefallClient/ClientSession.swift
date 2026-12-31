@@ -221,12 +221,9 @@ public final class ClientSession {
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
-        let browser: () -> URL? = { [weak self] in
-            guard let self, let target = self.config.targetApp else { return nil }
-            let bound = self.capturer?.bound
-            guard !self.config.isPrivate || bound != nil,
-                  let bundle = AXSearch.app(target: target, bound: bound)?.bundleURL?.standardizedFileURL else { return nil }
-            // Only an app registered for both web schemes, never an arbitrary URL handler.
+        // Only an app registered for both web schemes, never an arbitrary URL handler.
+        let ifBrowser: (URL?) -> URL? = { app in
+            guard let bundle = app?.standardizedFileURL else { return nil }
             for scheme in ["https", "http"] {
                 guard let sample = URL(string: "\(scheme)://example.com"),
                       NSWorkspace.shared.urlsForApplications(toOpen: sample).contains(where: { $0.standardizedFileURL == bundle })
@@ -234,7 +231,14 @@ public final class ClientSession {
             }
             return bundle
         }
+        let browser: () -> URL? = { [weak self] in
+            guard let self, let target = self.config.targetApp else { return nil }
+            let bound = self.capturer?.bound
+            guard !self.config.isPrivate || bound != nil else { return nil }
+            return ifBrowser(AXSearch.app(target: target, bound: bound)?.bundleURL)
+        }
         executor.targetBrowser = browser
+        executor.frontBrowser = { ifBrowser(NSWorkspace.shared.frontmostApplication?.bundleURL) }
         // Private Drive types only while the app capture is bound to is in front.
         executor.boundTarget = { [weak self] in
             guard let self, self.config.isPrivate else { return nil }
