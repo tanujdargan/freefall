@@ -23,6 +23,7 @@ import pytest
 from everyday_cases import CASES, STILL_PAGE, Case, Outcome
 from everyday_mac import FakeMac
 from brain_host import as_brain_host
+from freefall.brain.effect import EffectChecker
 from freefall.config import Config
 from freefall.server import Hub
 from freefall.server.session import HEADER
@@ -74,7 +75,10 @@ async def _send(ws, kind, **data):
 async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[FakeMac, Outcome]:
     as_brain_host(monkeypatch, "macos")
     model = StubModel(case.model)
+    # Screen checks must never consume the planner's next command.
+    checks = StubModel(json.dumps({"verdict": reply}) for reply in case.verdicts)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: model)
+    monkeypatch.setattr("freefall.server.session.EffectChecker", lambda _: EffectChecker(checks))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # never used: the stub plans
     mac = FakeMac(front=case.front, running=set(case.running), page_scrolls=case.page_scrolls)
     config = Config(provider="openai:gpt-6-luna", decider="local", stt="fake:search", app_response_timeout_s=0.4)
@@ -168,6 +172,7 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             except TimeoutError:
                 raise AssertionError(f"{case.id} did not finish in {timeout} s; events {seen[-30:]}") from None
             await asyncio.wait_for(s.job, 1)
+    assert checks.calls == len(case.verdicts), case.id
     return mac, Outcome(state=state, errors=tuple(errors), model_turns=model.calls, confirmations=tuple(asked))
 
 
