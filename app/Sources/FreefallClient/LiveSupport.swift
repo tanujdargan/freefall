@@ -41,9 +41,11 @@ public enum AXSearch {
     /// The role the brain sees. A search field is a text field with subrole
     /// AXSearchField and is reported as AXSearchField: the safety gate lets
     /// Return there search without asking, and never trusts a field's label
-    /// for that ("Email address" is a form field).
+    /// for that ("Email address" is a form field). A tab is a radio button
+    /// with subrole AXTabButton and is reported as AXTab.
     public static func reportedRole(role: String, subrole: String) -> String {
         if role == "AXIncrementor" { return "AXTextField" }  // a web page's number box: text goes in it
+        if role == "AXRadioButton", subrole == "AXTabButton" { return "AXTab" }  // not an option of a form
         return role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
     }
 
@@ -75,22 +77,27 @@ public enum AXSearch {
         // inherits (ElementContext), for the brain's safety gate, and the
         // open container it sits in (`layer`).
         // The last field is true only for an open container's own entry.
-        var stack: [(AXNode, String, String, String?, Bool)] = windows.map { ($0, "", "", nil, false) }
+        var walk = PagesLast<(AXNode, String, String, String?, Bool)>(windows.map { ($0, "", "", nil, false) })
         // An open container starts with the dialog text of the dialog it sits
         // in (a popover in a "Delete account?" dialog window), as it would
         // have had walked from its window: the gate reads it.
-        stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
+        walk.push(transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) })
         var seen = 0
         var visited: Set<AXUIElement> = []  // a web table lists each cell under its row and under its column
-        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit,
+        while let node = walk.next(), seen < maxNodes, out.count < limit,
               until.map({ Date() < $0 }) ?? true {
             seen += 1
+            let (n, ancestor, dialog, inherited, isRoot) = node
             // An open container is walked once, from its own entry: not again
             // from its window, nor from a dialog window it sits in (a popover
             // or sheet inside a dialog).
             if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
+            let role = n.role
+            // A long page alone can use up the time: the window's own controls
+            // (tabs, toolbar) are read before it. One in an open container is on top.
+            if role == "AXWebArea", inherited == nil, !isRoot, walk.putOff(node) { continue }
             guard visited.insert(n.element).inserted else { continue }
-            let role = n.role, subrole = n.subrole
+            let subrole = n.subrole
             if isSecure(role: role, subrole: subrole) {
                 // Listed by role and frame only (never a name or value), so
                 // the brain's gate can tell a click or typing lands in a
@@ -122,7 +129,7 @@ public enum AXSearch {
                 let own = title.isEmpty ? label : title
                 let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own) ? dialogText(n, title: own) : dialog
-                stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
+                walk.push(n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
         return (a.localizedName, out)
