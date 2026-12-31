@@ -133,12 +133,15 @@ public enum CaptureSource: String, Equatable, Sendable {
         for e in planned {
             let p: (x: Double, y: Double)
             switch e.kind {
-            case .mouseDown, .mouseUp, .scroll:
+            case .mouseDown, .mouseUp, .mouseDrag, .scroll:
                 if let x = e.x, let y = e.y { p = (x, y) } else if e.kind == .mouseDown { p = pointer } else { continue }
             default:
                 continue
             }
             let top = stack.first(where: { $0.contains(p.x, p.y) })
+            // A drag can cross an empty gap between the app's windows. It
+            // cannot cross another app's window or drop in the gap.
+            if e.kind == .mouseDrag && top == nil { continue }
             if top?.isTarget != true { return (p, top) }
         }
         return nil
@@ -163,6 +166,25 @@ public struct StackedWindow: Equatable, Sendable {
     public func contains(_ px: Double, _ py: Double) -> Bool { px >= x && px < x + w && py >= y && py < y + h }
 }
 
+/// Each new stream starts with a fresh binding. System interruption permits
+/// a retry on a new stream, but explicit stop does not.
+package enum CaptureBinding: Equatable, Sendable {
+    case starting, streaming(ProcessIdentity?), interrupted, stopped
+
+    package var activeProcess: ProcessIdentity? {
+        guard case .streaming(let process) = self else { return nil }
+        return process
+    }
+
+    package mutating func started(_ process: ProcessIdentity?) {
+        if case .starting = self { self = .streaming(process) }
+    }
+
+    package mutating func interrupt() {
+        if self != .stopped { self = .interrupted }
+    }
+}
+
 /// A process instance: pid plus kernel start time. A pid alone can be reused
 /// by an unrelated app after the target exits; the start time cannot.
 public struct ProcessIdentity: Hashable, Sendable {
@@ -173,6 +195,12 @@ public struct ProcessIdentity: Hashable, Sendable {
         self.pid = pid
         self.startSec = startSec
         self.startUsec = startUsec
+    }
+
+    /// A launcher can carry its original selection across process startup.
+    public init?(target: String, startMicroseconds: String) {
+        guard let pid = Int32(target), pid > 0, let start = Int(startMicroseconds), start > 0 else { return nil }
+        self.init(pid: pid, startSec: start / 1_000_000, startUsec: start % 1_000_000)
     }
 
     /// Frames may be emitted only while the bound process is the one running

@@ -49,19 +49,22 @@ public enum AXSearch {
         return role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
     }
 
-    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found, _) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000,
+                                owner: pid_t? = nil) -> (String?, [AXElementInfo]) {
+        let (name, found, _) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes, owner: owner)
         return (name, found.map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle, and whether every tab of the
     /// windows is among them.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil)
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil,
+                        owner: pid_t? = nil)
         -> (String?, [(AXNode, AXElementInfo)], everyTab: Bool)
     {
         guard let a, let m = mapping else { return (nil, [], false) }
-        let root = AXNode.application(pid: a.processIdentifier)
+        guard owner == nil || owner == a.processIdentifier else { return (nil, [], false) }
+        let root = AXNode.application(pid: a.processIdentifier).scoped(to: owner)
         // Chrome lists nothing inside its pages until something asks the app
         // itself for its role: the walk below starts at the windows, so a
         // freshly started Chrome showed only its title bar. An app that hangs
@@ -206,9 +209,9 @@ public enum AXSearch {
     /// and a question would name the page instead of an unlabeled button.
     /// Never a value.
     /// Call it off the main thread: an app that hangs answers late.
-    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, ancestor: String, context: String)? {
-        guard let a else { return nil }
-        let root = AXNode.application(pid: a.processIdentifier)
+    public static func focus(of a: NSRunningApplication?, owner: pid_t? = nil) -> (role: String, title: String, ancestor: String, context: String)? {
+        guard let a, owner == nil || owner == a.processIdentifier else { return nil }
+        let root = AXNode.application(pid: a.processIdentifier).scoped(to: owner)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
         guard let f = root.focused else { return nil }
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)

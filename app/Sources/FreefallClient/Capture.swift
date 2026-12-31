@@ -51,7 +51,28 @@ public struct CaptureOptions: Sendable {
     public var mode: CaptureMode = .defaultMode
     /// The app input is aimed at (name, bundle id or pid). In `app` mode
     /// only its windows are captured, at their screen positions.
-    public var targetApp: String?
+    public var targetApp: String? {
+        didSet {
+            // A name can follow a relaunch. A selected pid names just one instance,
+            // including across capture restarts and the wait for its first window.
+            requestedProcess = targetApp.flatMap { Int32($0) }.flatMap { $0 > 0 ? ProcessIdentity.of($0) : nil }
+        }
+    }
+    private var requestedProcess: ProcessIdentity?
+
+    public mutating func select(_ process: ProcessIdentity) -> Bool {
+        targetApp = String(process.pid)
+        guard requestedProcess == process else {
+            requestedProcess = nil
+            return false
+        }
+        return true
+    }
+
+    func accepts(_ process: ProcessIdentity) -> Bool {
+        guard let targetApp, Int32(targetApp) != nil else { return true }
+        return requestedProcess == process
+    }
     /// Private mode with a target app: mask, crop and bind to its process.
     public var guardsFrames: Bool { mode.guardsFrames(targetApp: targetApp) }
     /// How long a just-launched target app gets to appear on screen.
@@ -71,7 +92,7 @@ public struct CaptureOptions: Sendable {
 public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
     let clock: SessionClock
-    let onFrame: (CapturedFrame) -> Void
+    let onFrame: (ScreenCapturer, CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
     /// The stream stopped: the system stopped it (its display slept, was
     /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
@@ -90,7 +111,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
 
-    public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
+    public convenience init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
+        self.init(options: options, clock: clock) { _, frame in onFrame(frame) }
+    }
+
+    init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (ScreenCapturer, CapturedFrame) -> Void) {
         self.options = options
         self.clock = clock
         self.onFrame = onFrame
@@ -162,7 +187,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .targetApp:
             // Bind to this process instance (pid + start time) for the whole
             // capture; a later owner of the same pid is never captured.
-            guard let app = targetApp, let id = ProcessIdentity.of(app.processID) else { throw Self.stoppedError }
+            guard let app = targetApp, let id = ProcessIdentity.of(app.processID), options.accepts(id) else {
+                throw Self.stoppedError
+            }
             filter = Self.appFilter(scDisplay, app: app)
             bound = id
             // Crop only here, to the process matched and bound above.
@@ -184,6 +211,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped { throw Self.stoppedError }
         try await s.startCapture()
         stream = s
+        captureStarted()
         lastRegionCheck = clock.now()
         beginWatchdog(filter: filter)
         if stopped { stop() }  // stop() raced the asynchronous start
@@ -191,13 +219,20 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     static let stoppedError = NSError(domain: "Freefall", code: 3, userInfo: [NSLocalizedDescriptionKey: "capture stopped"])
 
-    /// Set once by stop() (or when the bound process goes away); no frame is
-    /// emitted afterwards.
+    /// Stream callbacks and the input queue can race the start completion.
     private let stopLock = NSLock()
-    private var _stopped = false
-    var stopped: Bool {
-        stopLock.lock(); defer { stopLock.unlock() }
-        return _stopped
+    private var binding = CaptureBinding.starting
+    var streamState: CaptureBinding { stopLock.withLock { binding } }
+    var activeProcess: ProcessIdentity? { streamState.activeProcess }
+    var stopped: Bool { streamState == .stopped }
+
+    func captureStarted() {
+        stopLock.withLock { binding.started(bound) }
+    }
+
+    /// The session may retry with a new capturer, but this one cannot authorize more input.
+    func invalidateStream() {
+        stopLock.withLock { binding.interrupt() }
     }
 
     var fullDisplay: DisplayGeometry
@@ -456,10 +491,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public func stop() {
+        stopLock.withLock { binding = .stopped }
         if let o = drawObserver { NotificationCenter.default.removeObserver(o); drawObserver = nil }
-        stopLock.lock()
-        _stopped = true
-        stopLock.unlock()
         stopWatchdog()
         let s = stream
         stream = nil
@@ -548,6 +581,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// then the watchdog must not take the dead stream's silence for a quiet
     /// screen and send pictures of its old display.
     func streamStopped(_ error: Error) {
+        invalidateStream()
         stopWatchdog()
         onError?("capture stopped: \(error.localizedDescription)")
         onStop?(error)
@@ -686,7 +720,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
-            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
+            guard let id = activeProcess, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
                                       area: area)
             guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
@@ -695,7 +729,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             windows = out.windows
             jpeg = out.jpeg
             // The process may have exited while encoding: drop the frame.
-            guard boundAlive(id) else { return }
+            guard activeProcess == id, boundAlive(id) else { return }
         } else {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
@@ -772,7 +806,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let ts = clock.now()
         lastSent = ts
         framesSent += 1
-        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
+        onFrame(self, CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured))
     }
 

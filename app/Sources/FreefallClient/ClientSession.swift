@@ -140,7 +140,23 @@ public final class ClientSession {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
     }
-    var capturer: ScreenCapturer?
+    // Commands check the active capture from the input queue while the main queue replaces it.
+    private let captureLock = NSLock()
+    private var _capturer: ScreenCapturer?
+    var capturer: ScreenCapturer? {
+        get { captureLock.withLock { _capturer } }
+        set { captureLock.withLock { _capturer = newValue } }
+    }
+    var sharedProcess: ProcessIdentity? {
+        guard config.isPrivate else { return nil }
+        return captureLock.withLock { _capturer?.activeProcess }
+    }
+
+    func stillSharing(_ process: ProcessIdentity?) -> Bool {
+        guard config.isPrivate else { return true }
+        guard let process else { return false }
+        return sharedProcess == process && executor.targetAlive(process)
+    }
     var tap: UserInputTap?
     /// Replaced in tests, so no real input tap is needed.
     var makeTap: (SessionClock) -> UserInputTap = { UserInputTap(clock: $0) }
@@ -182,6 +198,7 @@ public final class ClientSession {
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, ancestor: String, context: String)?
+    var focusOwner: ProcessIdentity?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
@@ -212,6 +229,8 @@ public final class ClientSession {
     }
 
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
+        var config = config
+        if config.capture.targetApp != config.targetApp { config.capture.targetApp = config.targetApp }
         self.config = config
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
@@ -233,16 +252,15 @@ public final class ClientSession {
         }
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
-            let bound = self.capturer?.bound
+            let bound = self.sharedProcess
             guard !self.config.isPrivate || bound != nil else { return nil }
             return ifBrowser(AXSearch.app(target: target, bound: bound)?.bundleURL)
         }
         executor.targetBrowser = browser
         executor.frontBrowser = { ifBrowser(NSWorkspace.shared.frontmostApplication?.bundleURL) }
-        // Private Drive types only while the app capture is bound to is in front.
-        executor.boundTarget = { [weak self] in
-            guard let self, self.config.isPrivate else { return nil }
-            return self.capturer?.bound
+        if config.isPrivate && config.captureEnabled {
+            executor.boundTarget = { [weak self] in self?.sharedProcess }
+            simulation.boundTarget = executor.boundTarget
         }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
@@ -411,14 +429,23 @@ public final class ClientSession {
 
     public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain Freefall started. Nothing was sent to it."
 
+    func acceptsFrame(from source: ScreenCapturer) -> Bool {
+        // Delivery may have waited on the main queue across a stop or restart.
+        guard !closed, !sharingStoppedByUser, capturer === source, case .streaming(let process) = source.streamState else {
+            return false
+        }
+        return stillSharing(process)
+    }
+
     /// A capturer for this session. A restart (Private mode retry) continues
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async {
-                self?.noteScreenFrame()
-                self?.sendFrame(f)
+        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] source, f in
+            DispatchQueue.main.async { [weak self, weak source] in
+                guard let self, let source, self.acceptsFrame(from: source) else { return }
+                self.noteScreenFrame()
+                self.sendFrame(f)
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
@@ -432,13 +459,17 @@ public final class ClientSession {
         c.onHold = { [weak self] why, since in
             DispatchQueue.main.async { self?.heldFrames(why, since: since) }
         }
-        c.onError = { [weak self] e in
+        c.onError = { [weak self, weak c] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                guard let self, let c, self.capturer === c, !self.closed else { return }
+                self.events.log(e)
+                if e.contains("target app exited") {
+                    self.capturing = false
+                    self.discardPrivateWork()
+                }
                 if e == ScreenCapturer.needsAccessibility {
-                    self?.overlay?.model.showError("Allow Accessibility to share the screen")
-                    self?.events.error(ErrorEvent(code: "accessibility", message: e))
+                    self.overlay?.model.showError("Allow Accessibility to share the screen")
+                    self.events.error(ErrorEvent(code: "accessibility", message: e))
                 }
             }
         }
@@ -487,12 +518,28 @@ public final class ClientSession {
     /// sleep, lock or unlock do not start it again. Sharing again takes a
     /// reconnect.
     func captureStopped(_ source: ScreenCapturer, error: Error? = nil) {
+        source.invalidateStream()
         if let error, ScreenCapturer.stoppedByUser(error) {
             userStoppedSharing(source)
             return
         }
         guard restartsCapture(source), captureRestart == nil else { return }
+        discardPrivateWork()
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
+    }
+
+    private func discardPrivateWork() {
+        guard config.isPrivate else { return }
+        halt(nack: .userInput)
+        frames.removeAll()
+        latest = nil
+        history = FrameHistory(staleMs: config.staleMs)
+        tables.removeAll()
+        lastTable = nil
+        pendingElements = nil
+        focusOwner = nil
+        lastFocus = nil
+        lastFocusAfter = nil
     }
 
     /// The user stopped this session's sharing. Never cleared: a new session
@@ -599,6 +646,7 @@ public final class ClientSession {
     /// The socket can be healthy even when capture never produced a frame.
     /// Keep system error text and private app names out of the overlay.
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+        source.invalidateStream()
         guard capturer === source, !source.stopped else { return }
         capturing = false
         let cause = error as NSError
@@ -656,7 +704,6 @@ public final class ClientSession {
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
-        if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
         if o.mode == .screen, let d = Displays.containing(Displays.pointer) { o.displayID = d.id }
@@ -789,7 +836,7 @@ public final class ClientSession {
 
     func targetFrontmost() -> Bool {
         if let check = targetFrontmostCheck { return check() }
-        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier else { return false }
+        guard let pid = executor.sharedPID else { return false }
         return Apps.frontmost?.processIdentifier == pid
     }
 
@@ -819,18 +866,21 @@ public final class ClientSession {
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
         let target = config.targetApp ?? q.app
-        let bound = config.isPrivate ? capturer?.bound : nil
+        let bound = sharedProcess
+        let canRead = !config.isPrivate || bound != nil
         let mapping = latest
         let t0 = Date()
         axWork.async { [weak self] in
-            let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let app = canRead ? AXSearch.app(target: target, bound: bound) : nil
+            let (name, els) = AXSearch.elements(of: app, mapping: mapping, owner: bound?.pid)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
+                let valid = self.stillSharing(bound)
+                self.send(EventType.axResult, AXResult(queryID: q.query_id, app: valid ? name : nil,
+                                                      elements: valid ? els : [], windows: valid ? wins : [],
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
-                self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+                self.events.axQuery(q, valid ? els.count : 0, Date().timeIntervalSince(t0) * 1000)
             }
         }
     }
@@ -904,7 +954,7 @@ public final class ClientSession {
     /// (`ElementReader.Shown`). One read at a time; the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
         guard !stopped else { return }
-        let bound = capturer?.bound
+        let bound = sharedProcess
         if config.isPrivate && bound == nil { return }
         if readingElements {
             pendingElements = (seq, mapping)
@@ -919,14 +969,16 @@ public final class ClientSession {
             let app = target == nil ? acting.flatMap { NSRunningApplication(processIdentifier: $0) }
                                     : AXSearch.app(target: target, bound: bound)
             let shown = target == nil ? app.map { ElementReader.Shown(pid: $0.processIdentifier, hidePasswordManagers: hidesManagers, behind: behind) } : nil
-            let (entries, truncated, everyTab) = ElementReader.table(of: app, mapping: mapping, shown: shown)
+            let (entries, truncated, everyTab) = ElementReader.table(of: app, mapping: mapping, shown: shown, owner: bound?.pid)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, everyTab: everyTab)
+                if self.stillSharing(bound) {
+                    self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, everyTab: everyTab)
+                }
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -1016,7 +1068,7 @@ public final class ClientSession {
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy || force else { return }
-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let targetPID = executor.sharedPID
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
         // What Space or Return would press, for the brain's safety gate: read
@@ -1028,18 +1080,22 @@ public final class ClientSession {
         // command may have made stale, however late the read arrives.
         if AXPermission.trusted, !readingFocus {
             readingFocus = true
-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            let bound = sharedProcess
+            let app = config.isPrivate && bound == nil ? nil : AXSearch.app(target: config.targetApp, bound: bound)
             let after = lastRanCmd
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let f = AXSearch.focus(of: app)
+                let f = AXSearch.focus(of: app, owner: bound?.pid)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.readingFocus = false
+                    guard self.stillSharing(bound) else { return }
+                    self.focusOwner = bound
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
                 }
             }
         }
-        let focus = lastFocus
+        let focus = stillSharing(focusOwner) ? lastFocus : nil
         var s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusAncestor: focus?.ancestor, focusContext: focus?.context,
                             focusAfterCmd: lastFocusAfter)
@@ -1232,7 +1288,7 @@ public final class ClientSession {
     /// is bound to), else the frame's area. Global points.
     func inkClip(_ m: Mapping?) -> [CGRect]? {
         if config.targetApp != nil {
-            guard let pid = capturer?.bound?.pid else { return m.map { [Self.area($0)] } ?? [] }
+            guard let pid = executor.sharedPID else { return m.map { [Self.area($0)] } ?? [] }
             return ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
         }
         return m.map { [Self.area($0)] }
@@ -1339,18 +1395,30 @@ public final class ClientSession {
             return
         }
         let target = config.targetApp
+        let bound = sharedProcess
         let free = spec.shape == .answer && spec.nums.isEmpty && element == nil
         let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
         axWork.async { [weak self] in
             // The window it sits on (it follows that window), and that app's
             // password fields: frames only, never values, never sent.
             guard let self else { return }
-            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
+            let pid = target == nil ? element?.node.pid : self.executor.sharedPID
+            if target != nil && pid == nil {
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    done(ExecOutcome(ok: false, error: "no_target_app", via: "none"))
+                }
+                return
+            }
             let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
-            let win = found.window
+            let win = found.window.flatMap { window in pid == nil || window.pid == pid ? window : nil }
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
+                guard self.stillSharing(bound) else {
+                    done(ExecOutcome(ok: false, error: "no_target_app", via: "none"))
+                    return
+                }
                 if covers {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
                     return
@@ -1401,6 +1469,10 @@ public final class ClientSession {
         }
         guard let backend = backend(for: cmd) else {
             finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
+            return
+        }
+        if config.captureEnabled, config.isPrivate, backend.keysStayInApp, !stillSharing(sharedProcess) {
+            finish(cmd, ExecOutcome(ok: false, error: "no_target_app", via: "none"))
             return
         }
         let ticket = generation

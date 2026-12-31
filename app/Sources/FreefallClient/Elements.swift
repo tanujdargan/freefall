@@ -24,12 +24,12 @@ public enum ElementReader {
     /// The numbered table for one frame: actionable and enabled first, at most `limit`.
     /// `everyTab`: no tab of the app's windows is missing from it.
     public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit,
-                             shown: Shown? = nil) -> (entries: [ElementEntry<AXNode>], truncated: Bool, everyTab: Bool)
+                             shown: Shown? = nil, owner: pid_t? = nil) -> (entries: [ElementEntry<AXNode>], truncated: Bool, everyTab: Bool)
     {
         // On the whole screen the app can be any app, however large its tree:
         // a slow one gives the elements read in time, marked truncated.
         let end = shown == nil ? nil : Date().addingTimeInterval(readBudget)
-        let (_, found, everyTabRead) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, until: end)
+        let (_, found, everyTabRead) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, until: end, owner: owner)
         let late = end.map { Date() >= $0 } ?? false
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }

@@ -516,6 +516,8 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
+On macOS, a launcher can pass `connect --capture app --target-app PID --target-start-us MICROSECONDS` with the process start time in microseconds since the Unix epoch. If that process has exited or been replaced, the client refuses the selection. A numeric target covers all windows belonging to that process. It also disables app and URL launches, picture copy, common clipboard shortcuts and Hide Others. App selection does not isolate the app's own actions or make its contents safe to share.
+
 ## Safety
 
 Freefall acts for you and stays out of your way, and you can always stop it:
