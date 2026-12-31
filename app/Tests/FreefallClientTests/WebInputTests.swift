@@ -51,88 +51,37 @@ import Testing
         #expect(!Executor.moved(marks([nil, nil, still]), from: before, by: down))  // unreadable is no proof
     }
 
-    @Test func aPageScrollIsOneTryAndSendsAKeyOnlyToThePageItself() {
-        for (dy, focused, expected) in [(CGFloat(800), true, "pagedown"), (-800, true, "pageup"), (800, false, "show 800"),
-                                        (490, true, "pagedown"), (200, true, "show 200")] {
+    @Test func aPageScrollIsOneKeyToThePageItselfOrNothing() {
+        let cases: [(CGFloat, Bool, [String])] = [(800, true, ["pagedown"]), (-800, true, ["pageup"]), (490, true, ["pagedown"]),
+                                                  (800, false, []), (40, true, [])]
+        for (dy, focused, expected) in cases {
             for lands in [true, false] {
                 let (ex, poster) = executor()
                 ex.scrollSettleTimeout = 0
                 var did: [String] = [], y: CGFloat = 0
                 let page = Executor.WebPage(height: 1000, focused: { focused },
                                             key: { did.append($0); if lands { y -= dy }; return true },
-                                            show: { did.append("show \(Int($0))"); if lands { y -= dy }; return true })
-                let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [{ CGPoint(x: 0, y: y) }])
-                #expect(did == [expected] && out.ok && poster.log.isEmpty)
-                #expect(out.observed["unverified"] == (lands ? nil : "true"))
+                                            marks: [{ CGPoint(x: 0, y: y) }])
+                let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [])
+                #expect(did == expected && out.ok == !expected.isEmpty && poster.log.isEmpty)
+                #expect(out.error == (expected.isEmpty ? "background_scroll" : nil))
+                #expect(out.observed["scrolled"] == (out.ok ? "page" : nil))
+                #expect(out.observed["unverified"] == (out.ok && !lands ? "true" : nil))
             }
         }
-    }
-
-    final class Part {
-        var name: String, frame: CGRect, children: [Part], shows: Bool
-        weak var parent: Part?
-        init(_ name: String, _ y: CGFloat, _ height: CGFloat, shows: Bool = true, _ children: [Part] = []) {
-            self.name = name
-            self.shows = shows
-            self.children = children
-            frame = CGRect(x: 0, y: y, width: 100, height: height)
-            for c in children { c.parent = self }
-        }
-    }
-
-    let view = CGRect(x: 0, y: 100, width: 100, height: 900)
-
-    func beyond(_ down: Bool, from start: Part, in page: Part) -> String? {
-        let tree = Executor.PageTree<Part>(children: { $0.children }, parent: { $0.parent }, same: { $0 === $1 }, frame: { $0.frame }, shows: { $0.shows })
-        return Executor.beyond(view, down: down, from: start, in: page, tree)?.name
-    }
-
-    /// As Chrome reports a scrolled page: all that is out of view sits at the
-    /// edge with no height, and the container is one point high at the top.
-    @Test func theNextPartOutOfViewIsFoundInPageOrder() {
-        let start = Part("start", 400, 20), contents = Part("contents", 120, 20)
-        let page = Part("page", 100, 900, [
-            Part("everything", 100, 1, [
-                Part("title", 100, 0), contents,
-                Part("main", 100, 1, [
-                    Part("intro", 100, 0), Part("just above", 100, 0),
-                    Part("lead", 130, 100), start, Part("low", 900, 40),
-                    Part("next", 1000, 0, [Part("just below", 1000, 0)]), Part("far", 1000, 0),
-                ]),
-                Part("page end", 1000, 0),
-            ]),
-        ])
-        #expect(beyond(true, from: start, in: page) == "just below")
-        #expect(beyond(false, from: start, in: page) == "just above")
-    }
-
-    @Test func aJumpInPageOrderIsNotFollowed() {
-        // Nothing in view reaches the top edge, so what comes before may be anywhere above.
-        let start = Part("start", 700, 20)
-        let page = Part("page", 100, 900, [Part("top of the page", 100, 0), start, Part("last", 960, 20)])
-        #expect(beyond(false, from: start, in: page) == nil)
-        #expect(beyond(true, from: start, in: page) == nil)  // the end of the page is in view
-    }
-
-    @Test func aScrollStartsFromTextInTheMiddleColumn() {
-        let p = CGPoint(x: 5, y: 500), text = CGRect(x: 40, y: 565, width: 20, height: 20)
-        func pick(_ hit: (CGPoint) -> (String, Bool, CGRect?)?) -> String? { Executor.textInView(view, near: p, hit: hit) }
-        #expect(pick { q in text.contains(q) ? ("text", true, text) : ("page", false, view) } == nil)  // no point falls on it
-        let line = CGRect(x: 40, y: 590, width: 20, height: 40)
-        #expect(pick { q in line.contains(q) ? ("text", true, line) : ("page", false, view) } == "text")
-        #expect(pick { _ in ("old", true, CGRect(x: 40, y: 0, width: 20, height: 5)) } == nil)  // a frame from before the last scroll
-    }
-
-    @Test func aPageThatCannotScrollIsAFailureAndUnreadableIsNotSuccess() {
         let (ex, _) = executor()
         ex.scrollSettleTimeout = 0
-        var keys = 0
-        var page = Executor.WebPage(height: 1000, focused: { false }, key: { _ in keys += 1; return true }, show: { _ in false })
-        #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: []).error == "background_scroll")
+        let page = Executor.WebPage(height: 1000, focused: { true }, key: { _ in true })
         #expect(ex.scrollPage(page, by: CGSize(width: 800, height: 0), marks: []).error == "background_scroll")
-        #expect(keys == 0)
-        page.show = { _ in true }
         #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: [{ nil }]).observed["unverified"] == "true")
+    }
+
+    @Test func aPageIsWatchedByContentThatHoldsThePointAskedAbout() {
+        let view = CGRect(x: 0, y: 100, width: 100, height: 1000)
+        let line = CGRect(x: 40, y: 580, width: 20, height: 40)  // the middle point is on it
+        let found = Executor.contentInView(view, same: ==) { q in line.contains(q) ? ("line", line) : ("page", view) }
+        #expect(found == ["line"])
+        #expect(Executor.contentInView(view, same: ==) { _ in ("old", CGRect(x: 0, y: 0, width: 100, height: 5)) }.isEmpty)
     }
 
     @Test func fillingAOneLineFieldReplacesWhatItHeld() {

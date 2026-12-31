@@ -1948,6 +1948,8 @@ class Brain:
         status = "ok" if res.error is None else f"error: {res.error}"
         if res.unverified:
             status = "sent, but the app did not confirm it: check the screenshot"
+        if res.by_page:
+            status += ", by one page, not the amount in the line"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
         if verdict.action == "confirm":

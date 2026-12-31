@@ -641,31 +641,25 @@ public final class Executor {
         /// The page itself has keyboard focus: no field or control in it, no other page, not the address bar.
         var focused: () -> Bool
         var key: (String) -> Bool
-        /// Bring the first thing below (or, for a negative number, above) the visible part into view.
-        var show: (CGFloat) -> Bool
         /// Where its content is now, besides what is around the point.
         var marks: [() -> CGPoint?] = []
     }
 
-    /// Scroll a web page in Background. Chrome drops a wheel posted to its
-    /// process, so none is sent: it could only arrive late and scroll twice.
-    /// One way is tried, once: Page Down when the page itself has focus, else
-    /// an element further down is asked to show itself.
+    /// Scroll a web page in Background by one page. Chrome drops a wheel
+    /// posted to its process, so none is sent, and out of view it reports no
+    /// positions to scroll by. Page Down goes to the page itself or nowhere.
+    /// A page is a poor answer to a nudge: that is refused.
     func scrollPage(_ page: WebPage, by d: CGSize, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
         let marks = marks + page.marks
         let before = marks.map { $0() }, t = clock.now()
-        func done(_ via: String) -> ExecOutcome {
-            ExecOutcome(ok: true, via: via, postedAt: t, observed: scrolled(marks, from: before, by: d) ? [:] : ["unverified": "true"],
-                        planned: planned, cursor: cursor)
+        // With a modifier down the key means something else.
+        guard held.isEmpty, abs(d.width) < abs(d.height), abs(d.height) >= page.height * 0.15, page.focused(),
+              page.key(d.height > 0 ? "pagedown" : "pageup") else {
+            return ExecOutcome(ok: false, error: Self.pageScrollRefused, via: "none", planned: planned, cursor: cursor)
         }
-        if held.isEmpty, d.height != 0, abs(d.width) < abs(d.height) {  // with a modifier a scroll means something else
-            if abs(d.height) >= page.height * 0.3, page.focused() {
-                if page.key(d.height > 0 ? "pagedown" : "pageup") { return done("pid-events") }
-            } else if page.show(d.height) {
-                return done("ax-scroll")
-            }
-        }
-        return ExecOutcome(ok: false, error: Self.pageScrollRefused, via: "none", planned: planned, cursor: cursor)
+        var observed = ["scrolled": "page"]  // not the amount in the line
+        if !scrolled(marks, from: before, by: d) { observed["unverified"] = "true" }
+        return ExecOutcome(ok: true, via: "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
     /// The web page under `p`.
@@ -678,85 +672,27 @@ public final class Executor {
         guard let web = node, web.role == "AXWebArea", let whole = web.frame else { return nil }
         let window = app.allWindows.lazy.compactMap(\.frame).first { $0.contains(p) }
         let view = window.map { $0.intersection(whole) } ?? whole
-        let start = Self.textInView(view, near: p) { q in app.element(at: q).map { ($0, $0.children.isEmpty, $0.frame) } }
+        let content = Self.contentInView(view, same: { CFEqual($0.element, $1.element) }) { q in app.element(at: q).map { ($0, $0.frame) } }
         return WebPage(height: view.height,
                        focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
                        key: { self.postKey($0, to: web.pid) },
-                       show: { dy in
-                           guard let start, let there = Self.beyond(view, down: dy > 0, from: start, in: web, Self.pageTree) else { return false }
-                           return there.perform("AXScrollToVisible")
-                       },
-                       marks: start.map { n -> [() -> CGPoint?] in [{ n.frame?.origin }] } ?? [])
+                       marks: content.map { n in { n.frame?.origin } })
     }
 
-    /// Something in the middle column to start from: a sidebar can stay in
-    /// place, and what comes before it in page order is the top of the page.
-    /// Only an element without parts whose frame holds the point asked about
-    /// counts: any other answer is a container, or from before the last scroll.
-    static func textInView<Node>(_ view: CGRect, near p: CGPoint, hit: (CGPoint) -> (Node, Bool, CGRect?)?) -> Node? {
-        for x in [view.midX, view.midX - view.width / 8, view.midX + view.width / 8, p.x] {
-            for part in [0.5, 0.44, 0.56, 0.38, 0.62, 0.3, 0.7] {
-                let q = CGPoint(x: x, y: view.minY + view.height * part)
-                if let (node, leaf, frame) = hit(q), leaf, let frame, frame.contains(q), frame.height < view.height / 2 { return node }
+    /// A few elements across the visible part of a page, to see it move by.
+    /// Only one whose frame holds the point asked about counts: any other
+    /// answer is a container, or from before the last scroll.
+    static func contentInView<Node>(_ view: CGRect, same: (Node, Node) -> Bool, hit: (CGPoint) -> (Node, CGRect?)?) -> [Node] {
+        var found: [Node] = []
+        for y in [0.5, 0.35, 0.65, 0.2, 0.8] {
+            for x in [0.5, 0.35, 0.65, 0.2, 0.8] where found.count < 6 {
+                let q = CGPoint(x: view.minX + view.width * x, y: view.minY + view.height * y)
+                guard let (node, frame) = hit(q), let frame, frame.contains(q), frame.height < view.height / 2,
+                      !found.contains(where: { same($0, node) }) else { continue }
+                found.append(node)
             }
         }
-        return nil
-    }
-
-    /// Testable seam for `beyond`.
-    struct PageTree<Node> {
-        var children: (Node) -> [Node]
-        var parent: (Node) -> Node?
-        var same: (Node, Node) -> Bool
-        var frame: (Node) -> CGRect?
-        /// The element can be asked to show itself.
-        var shows: (Node) -> Bool
-    }
-
-    static var pageTree: PageTree<AXNode> {
-        PageTree(children: { $0.children }, parent: { $0.parent }, same: { CFEqual($0.element, $1.element) },
-                 frame: { $0.frame }, shows: { $0.actions.contains("AXScrollToVisible") })
-    }
-
-    /// The first element past the visible part of a page, in page order from
-    /// `start`, an element in view. Never chosen by distance: Chrome reports
-    /// everything out of view at the edge of it, with no height. Only elements
-    /// without parts are judged: Chrome gives the container of a scrolled page
-    /// as one point high at the top edge. What comes just before it in page
-    /// order must reach near that edge, or the page order jumps (a sidebar, a
-    /// header) and it can be far away. Chrome centres what it shows, so the
-    /// page moves by about half its visible height.
-    static func beyond<Node>(_ view: CGRect, down: Bool, from start: Node, in root: Node, _ tree: PageTree<Node>, limit: Int = 1500) -> Node? {
-        var left = limit
-        guard var seen = tree.frame(start) else { return nil }
-        func ordered(_ n: Node) -> [Node] { down ? tree.children(n) : tree.children(n).reversed() }
-        func search(_ n: Node, _ depth: Int) -> Node? {
-            guard left > 0, depth < 80 else { return nil }
-            left -= 1
-            let parts = ordered(n)
-            guard parts.isEmpty else {
-                for c in parts { if let found = search(c, depth + 1) { return found } }
-                return nil
-            }
-            guard let f = tree.frame(n) else { return nil }
-            if down ? f.minY >= view.maxY - 1 : f.maxY <= view.minY + 1 {
-                let gap = down ? view.maxY - seen.maxY : seen.minY - view.minY
-                return gap <= view.height * 0.35 && tree.shows(n) ? n : nil
-            }
-            if f.height > 1, f.intersects(view) { seen = f }
-            return nil
-        }
-        var node = start
-        for _ in 0..<80 {
-            guard !tree.same(node, root), let up = tree.parent(node) else { return nil }
-            var passed = false
-            for c in ordered(up) {
-                if passed, let found = search(c, 0) { return found }
-                if tree.same(c, node) { passed = true }
-            }
-            node = up
-        }
-        return nil
+        return found
     }
 
     /// What stays in place while its content scrolls.

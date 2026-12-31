@@ -434,6 +434,7 @@ class WireSink(Executor):
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
         result.unverified = isinstance(observed, dict) and observed.get("unverified") == "true"
+        result.by_page = cmd.verb == "scroll" and isinstance(observed, dict) and observed.get("scrolled") == "page"
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
@@ -460,8 +461,9 @@ RECOVERY_HINTS = {
     "background_click": "the page takes no click there in Background mode, so nothing was clicked. Use the page's "
     "elements listed this turn (press #N); a browser tab also has its number shortcut. Press Return or Space only when you can see that what you need has "
     "focus, never to find out what has it. If neither works, say so with say.",
-    "background_scroll": "the page could not be scrolled from here in Background mode, so nothing was sent. Use an "
-    "element of the page listed this turn, or say with say that you could not scroll.",
+    "background_scroll": "the page could not be scrolled, so nothing was sent. In Background mode only a page that has "
+    "keyboard focus itself, not a field in it, scrolls, and by about a page at a time. Use an element of the page "
+    "listed this turn, or ask the user with say to click an empty part of the page.",
     "focus_unverified": "that field did not take keyboard focus, so nothing was typed. Use type #N on its element, or "
     "try once more on the new screenshot.",
     "replacement_unverified": "the field did not take the new text. Look at the screenshot for what it holds now "
