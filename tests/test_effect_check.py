@@ -34,8 +34,11 @@ class Checker(FakeProvider):
         yield json.dumps({"seen": "the first tab", "verdict": verdict})
 
 
-def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode="background", decider="local"):
-    """The lines the client was sent, everything it was told, the planner's prompts and the session's last task."""
+def run_task(
+    monkeypatch, turns, checker, text="switch to the second tab", mode="background", decider="local", approve=(True,)
+):
+    """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
+    `approve`: the user's answers to approval questions, in order (the last one again)."""
     as_brain_host(monkeypatch, "macos")
     prompts = []
 
@@ -48,9 +51,10 @@ def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode=
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
     monkeypatch.setattr("freefall.server.session.EffectChecker", lambda _: EffectChecker(checker))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    lines, events = [], []
+    lines, events, asked = [], [], 0
 
     async def run():
+        nonlocal asked
         async with client(mode, platform="macos") as (ws, s):
             s.cfg.provider, s.cfg.decider = "openrouter:test/planner", decider
             s.cfg.app_response_timeout_s = 0.05
@@ -64,7 +68,13 @@ def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode=
                         lines.append(cmd["line"])
                         await ack(ws, cmd)
                     if event["type"] == "confirm.request":
-                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                        await send(
+                            ws,
+                            "confirm.reply",
+                            confirm_id=data["confirm_id"],
+                            approved=approve[min(asked, len(approve) - 1)],
+                        )
+                        asked += 1
                     if event["type"] == "task.updated" and data.get("state") in ("done", "stopped", "asked"):
                         return data
 
@@ -142,7 +152,9 @@ def test_an_open_nobody_could_judge_is_refused_and_one_that_is_needed_runs(monke
 
 def test_a_site_the_user_named_opens_without_a_question(monkeypatch):
     checker = Checker("shown")
-    lines, *_ = run_task(monkeypatch, [['open "https://example.com"', 'done "Opened"']], checker, text="visit example.com")
+    lines, *_ = run_task(
+        monkeypatch, [['open "https://example.com"', 'done "Opened"']], checker, text="visit example.com"
+    )
     assert 'open "https://example.com"' in lines and len(checker.asked) == 1  # only the ending was checked
 
 
