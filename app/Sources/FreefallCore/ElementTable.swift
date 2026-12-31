@@ -61,24 +61,61 @@ public struct ElementEntry<Ref> {
     }
 }
 
+/// The order a tree is walked in: depth first, but web pages only after
+/// everything else, whatever a page holds.
+public struct PagesLast<Node> {
+    var stack: [Node]
+    var pages: [Node] = []
+    var readingPages = false
+
+    public init(_ roots: [Node]) { stack = roots }
+
+    /// The last node pushed, then the first page put off.
+    public mutating func next() -> Node? {
+        if let n = stack.popLast() { return n }
+        guard !pages.isEmpty else { return nil }
+        readingPages = true
+        return pages.removeFirst()
+    }
+
+    public mutating func push(_ nodes: [Node]) { stack.append(contentsOf: nodes) }
+
+    /// Keep a page for later. False once pages are being read: it is its turn.
+    public mutating func putOff(_ page: Node) -> Bool {
+        guard !readingPages else { return false }
+        pages.append(page)
+        return true
+    }
+}
+
 public enum ElementOrdering {
     public static let defaultLimit = 150
 
     /// What sits in an open menu, popover, sheet or dialog first (`layer`):
     /// it is on top, and a cap must never cut it for controls behind it.
+    /// Tabs come next, so controls of a long page never cut them (the first
+    /// third of the cap at most; more tabs are listed with the other controls).
     /// Then, within each, visible and actionable first (enabled controls,
     /// then disabled ones, then text and images), each group in reading
     /// order; capped at `limit` and numbered from 1. Returns the entries and
     /// whether any were cut.
     public static func numbered<Ref>(_ items: [ElementEntry<Ref>], limit: Int = defaultLimit) -> ([ElementEntry<Ref>], Bool) {
         func group(_ e: ElementEntry<Ref>) -> Int {
-            (e.info.layer == nil ? 3 : 0) + (e.actionable ? (e.snapshot.enabled ? 0 : 1) : 2)
+            (e.info.layer == nil ? 4 : 0) + (e.actionable ? (e.snapshot.enabled ? 0 : 1) : 2)
         }
-        let sorted = items.enumerated().sorted { a, b in
-            let ka = (group(a.element), a.element.info.y / 8, a.element.info.x, a.offset)
-            let kb = (group(b.element), b.element.info.y / 8, b.element.info.x, b.offset)
-            return ka < kb
-        }.map(\.element)
+        func inReadingOrder(_ found: [EnumeratedSequence<[ElementEntry<Ref>]>.Element], _ rank: (Int, ElementEntry<Ref>) -> Int)
+            -> [EnumeratedSequence<[ElementEntry<Ref>]>.Element]
+        {
+            found.sorted { a, b in
+                let ka = (rank(a.offset, a.element), a.element.info.y / 8, a.element.info.x, a.offset)
+                let kb = (rank(b.offset, b.element), b.element.info.y / 8, b.element.info.x, b.offset)
+                return ka < kb
+            }
+        }
+        let found = Array(items.enumerated())
+        let tabs = inReadingOrder(found.filter { $0.element.info.role == "AXTab" && $0.element.info.layer == nil }) { _, _ in 0 }
+        let first = Set(tabs.prefix(max(0, limit / 3)).map(\.offset))
+        let sorted = inReadingOrder(found) { first.contains($0) ? 3 : group($1) }.map(\.element)
         var out = Array(sorted.prefix(max(0, limit)))
         for i in out.indices {
             out[i].info.n = i + 1

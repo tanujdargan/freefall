@@ -118,6 +118,25 @@ import Testing
         #expect(keys == ["space"] && presses == 1)
     }
 
+    @Test func aTabPressCountsOnlyOnceTheTabIsSelected() {
+        let (ex, _) = executor()
+        ex.tabSettleTimeout = 0
+        var value: String? = "0", presses = 0, keys = 0
+        func tab(selects: Bool, accepts: Bool = true) -> Executor.PageControl {
+            .init(role: "AXRadioButton", value: { value }, focus: { true },
+                  press: { presses += 1; if selects { value = "1" }; return accepts }, key: { _ in keys += 1; return true })
+        }
+        let dropped = ex.pressTab(tab(selects: false))  // Chrome said yes and nothing changed
+        #expect(!dropped.ok && dropped.error == "background_click" && presses == 1)
+        #expect(!ex.pressTab(tab(selects: false, accepts: false)).ok)
+        let taken = ex.pressTab(tab(selects: true))
+        #expect(taken.ok && taken.via == "ax-press" && taken.observed["unverified"] == nil && presses == 3)
+        #expect(ex.pressTab(tab(selects: true)).ok && presses == 3)  // already selected
+        value = nil
+        #expect(ex.pressTab(tab(selects: false)).observed["unverified"] == "true")
+        #expect(keys == 0)
+    }
+
     /// Chrome answers "success" to a press on a plain card's text, which lists no press action.
     @Test func onlyAnElementThatListsAPressTakesOne() {
         #expect(!Executor.takesPress(["AXShowMenu", "AXScrollToVisible"]))

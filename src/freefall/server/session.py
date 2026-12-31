@@ -24,6 +24,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.effect import EffectChecker
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -204,11 +205,16 @@ def timed_out(text: str) -> bool:
     return "Timeout" in text or "timed out" in text or "time limit" in text
 
 
+WRONG_TARGET = "Something other than what you asked for was used. Check the screen."
+NOT_FOUND = "Could not find what you named, so nothing was chosen."
+UNVERIFIED = "Could not confirm that it worked. Check the screen."
+
+
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
     status in plain words, plus the error when there is one (keys scrubbed,
-    one line). "without verification" is kept for a model that said done
-    without the screen showing it."""
+    one line). A model that said done without the screen showing it gets one
+    fixed sentence: why it was not believed is for the log."""
     reason = " ".join(redact(result.error or "").split())
     if result.status == "error":
         model = getattr(result, "failed_model", "")
@@ -234,8 +240,12 @@ def failure_message(result) -> str:
         text = "Stopped: " + (getattr(result, "stuck_reason", "") or "the same actions kept repeating without progress")
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
+    elif result.status == "wrong_target":
+        text = WRONG_TARGET
+    elif result.status == "not_found":
+        text = NOT_FOUND
     else:
-        text = "Task ended without verification" + (f": {reason}" if reason else "")
+        text = UNVERIFIED
     return text[:300]
 
 
@@ -244,15 +254,6 @@ def acting_code(exc: AgentActing) -> str:
     agent_acting when another run holds it, acting_lock when the lock file
     cannot be opened."""
     return "acting_lock" if isinstance(exc, LockUnavailable) else "agent_acting"
-
-
-def failure_note(result, message: str) -> str:
-    """The History note of a failed task. An unverified run keeps the
-    model's claim, marked as unverified so it never reads as a success."""
-    if result.status == "unverified" and result.summary:
-        claim = " ".join(redact(result.summary).split())
-        return f"Not verified: {claim}"[:300]
-    return message
 
 
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
@@ -991,6 +992,14 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    def effect_checker(self, spec, decision):
+        """The planner's model looks at the screen where the checker is the
+        offline one, which cannot. Its own provider object: a planner turn may
+        be streaming on the other."""
+        if self.mode not in ("background", "drive") or getattr(decision, "name", "") != "local" or scripted(spec):
+            return None
+        return EffectChecker(get_provider(spec, self.cfg))
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -1018,6 +1027,7 @@ class Session:
             elements=None if self.local else self.elements,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
+            checker=self.effect_checker(provider or cfg.provider, decision) if planning and model is None else None,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
@@ -1293,7 +1303,9 @@ class Session:
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
-                if result.status == "asked":
+                if result.missing:
+                    self.stopped.add(t.id)  # the user is told it is not there: an answer, not a success
+                elif result.status == "asked":
                     self.asked.add(t.id)
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
@@ -1301,10 +1313,15 @@ class Session:
                 message = failure_message(result)
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
-                log(f"task {t.id} {result.status}: {message}")
+                why = (
+                    f" ({redact(result.error)})"
+                    if result.status in ("unverified", "wrong_target", "not_found") and result.error
+                    else ""
+                )
+                log(f"task {t.id} {result.status}: {message}{why}")
                 if acted_before_failure:
                     message = "Some steps ran. Check before retrying."
-                self.tasks.note(failure_note(result, message), t.id)
+                self.tasks.note(message, t.id)
                 self.stopped.add(t.id)
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:

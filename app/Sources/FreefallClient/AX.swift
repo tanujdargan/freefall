@@ -165,6 +165,8 @@ public struct AXNode: CustomStringConvertible {
 
     /// A number box in a web page reports the role of a stepper; it takes typed text too.
     public var isText: Bool { Self.textRoles.contains(role) || (role == "AXIncrementor" && isSettable(kAXValueAttribute)) }
+    /// A tab of a window (a browser's tab strip, a settings window), not of a web page's own tab list.
+    public var isTab: Bool { role == "AXTab" || (role == "AXRadioButton" && subrole == "AXTabButton") }
     public var isPressable: Bool { Self.pressRoles.contains(role) || actions.contains(kAXPressAction) && role != "AXWindow" }
 
     /// A password field (NSSecureTextField reports role AXTextField with

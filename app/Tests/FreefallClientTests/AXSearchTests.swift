@@ -65,6 +65,8 @@ import Testing
         #expect(AXSearch.reportedRole(role: "AXTextField", subrole: "") == "AXTextField")
         #expect(AXSearch.reportedRole(role: "AXTextArea", subrole: "AXSearchField") == "AXTextArea")
         #expect(AXSearch.reportedRole(role: "AXButton", subrole: "AXSearchField") == "AXButton")
+        #expect(AXSearch.reportedRole(role: "AXRadioButton", subrole: "AXTabButton") == "AXTab")
+        #expect(AXSearch.reportedRole(role: "AXRadioButton", subrole: "") == "AXRadioButton")  // a form's option
     }
 
     @Test func secureFieldsAreNeverListed() {

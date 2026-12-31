@@ -59,15 +59,14 @@ def test_model_error_reaches_the_user_history_and_log(monkeypatch, capsys):
         ),
         (
             RunResult("unverified", summary="opened Mail", error="model said done but step_done p=0.20 < 0.5"),
-            "Task ended without verification: model said done but step_done p=0.20 < 0.5",
+            "Could not confirm that it worked. Check the screen.",
         ),
     ],
 )
 def test_each_status_has_its_own_message(result, message):
     errors, notes, _ = finish(result)
     assert errors == [{"code": result.status, "message": message}]
-    # An unverified run keeps the model's claim in History, marked as unverified.
-    assert notes == (["Not verified: opened Mail"] if result.status == "unverified" else [message])
+    assert notes == [message]  # never the claim of a task that was not confirmed
 
 
 def test_unexpected_exception_is_named_not_hidden(capsys):
