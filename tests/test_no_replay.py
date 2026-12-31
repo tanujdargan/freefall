@@ -27,7 +27,8 @@ def test_a_denied_send_reaches_no_app_and_is_not_tried_another_way(monkeypatch):
     checker = Checker("shown")  # even one that would have believed it
     lines, events, prompts, end = run_task(monkeypatch, AGAIN, checker, text=TASK, approve=(False,))
     assert len(told(events, "confirm.request")) == 1
-    assert lines == [] and len(prompts) == 1 and checker.asked == []
+    assert lines == [] and len(prompts) == 1
+    assert all("typed_before" in facts for facts, _ in checker.asked)  # the line break was judged, no ending was
     assert end["state"] == "stopped" and [e["code"] for e in told(events, "error")] == ["stopped"]
 
 

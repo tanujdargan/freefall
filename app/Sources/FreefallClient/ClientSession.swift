@@ -320,6 +320,9 @@ public final class ClientSession {
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
+        overlay?.model.onConfirmExpired = { [weak self] id in
+            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: false, expired: true))
+        }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
             self.send(EventType.drawEvent, e)

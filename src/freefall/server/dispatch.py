@@ -260,6 +260,7 @@ class WireGate(SafetyGate):
             countdown_s=60,
             may_send=verdict.may_send,
         )
+        verdict.expired = approved is None
         await s.label("Working")
         return approved is True
 

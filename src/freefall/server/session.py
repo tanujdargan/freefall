@@ -207,6 +207,7 @@ def timed_out(text: str) -> bool:
 
 WRONG_TARGET = "Something other than what you asked for was used. Check the screen."
 NOT_FOUND = "Could not find what you named, so nothing was chosen."
+NO_ANSWER = "You did not answer in time, so that step was not done."
 UNVERIFIED = "Could not confirm that it worked. Check the screen."
 
 
@@ -852,7 +853,8 @@ class Session:
                         self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                    # None: nobody answered, as when `request` runs out of time.
+                    self.resolve(d["confirm_id"], None if d.get("expired") is True else d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
                 if d.get("scope") == "escape":
@@ -1319,11 +1321,14 @@ class Session:
                     else ""
                 )
                 log(f"task {t.id} {result.status}: {message}{why}")
+                unanswered = result.status == "stopped" and b.unanswered
+                if unanswered:
+                    message = NO_ANSWER
                 if acted_before_failure:
                     message = "Some steps ran. Check before retrying."
                 self.tasks.note(message, t.id)
                 self.stopped.add(t.id)
-                await self.emit("error", code=result.status, message=message)
+                await self.emit("error", code="no_answer" if unanswered else result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
             self.stopped.add(t.id)

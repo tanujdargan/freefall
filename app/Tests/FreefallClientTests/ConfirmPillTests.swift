@@ -40,6 +40,17 @@ import FreefallCore
         #expect(m.confirm == nil && b.answers.count == 1 && b.answers[0] == ("c1", true))
     }
 
+    @Test func aCountdownThatEndsIsNotAUsersNo() {
+        let (m, b) = model()
+        var expired: [String] = []
+        m.onConfirmExpired = { expired.append($0) }
+        m.answerConfirm(false, expired: true)
+        #expect(m.confirm == nil && expired == ["c1"] && b.answers.isEmpty)
+        m.requestConfirm(id: "c2", summary: "Press Send", countdown: 10)
+        m.answerConfirm(false, source: .key)
+        #expect(expired == ["c1"] && b.answers.count == 1 && b.answers[0] == ("c2", false))
+    }
+
     @Test func inputFreefallPostedNeverApproves() {
         for reason in ["the event was posted by Freefall", "Freefall was posting input"] {
             let (m, b) = model()

@@ -44,9 +44,11 @@ def run_task(
     elements=(),
     truncated=False,
     approve=(True,),
+    reply=None,
 ):
     """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
-    `approve`: the user's answers to approval questions, in order (the last one again)."""
+    `approve`: the user's answers to approval questions, in order (the last one again);
+    `reply`: what else each answer carries."""
     as_brain_host(monkeypatch, "macos")
     prompts = []
 
@@ -85,6 +87,7 @@ def run_task(
                             "confirm.reply",
                             confirm_id=data["confirm_id"],
                             approved=approve[min(asked, len(approve) - 1)],
+                            **(reply or {}),
                         )
                         asked += 1
                     if event["type"] == "task.updated" and data.get("state") in ("done", "stopped", "asked"):
@@ -314,3 +317,53 @@ def test_shortcuts_that_change_tabs():
         assert switches_tab(keys), keys
     for keys in (["tab"], ["shift", "tab"], ["1"], ["cmd", "t"], ["cmd", "shift", "4"], ["cmd", "left"]):
         assert not switches_tab(keys), keys
+
+
+NOTE = "at the end of this document, type the words bring a blanket"
+NOTES = [
+    dict(n=1, role="AXTextArea", title="Notes", value="Pack a lunch.", x=0, y=0, w=90, h=60),
+    dict(n=2, role="AXSearchField", title="Search", x=0, y=70, w=90, h=10),
+]
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [['type "\\nBring a blanket."'], ["press return"], ['type #1 "Bring a blanket.\\n"'], ["focus #1", "press return"]],
+)
+def test_a_line_break_nobody_asked_for_is_not_typed_nor_put_to_the_user(monkeypatch, turn):
+    checker = Checker("not_asked", "shown")
+    turns = [turn, ['type #1 "Bring a blanket."', 'done "Typed"']]
+    lines, events, prompts, end = run_task(monkeypatch, turns, checker, text=NOTE, elements=NOTES)
+    ran = [line for line in lines if not line.startswith("done")]
+    assert ran == [*turn[:-1], 'type #1 "Bring a blanket."'] and end["state"] == "done"
+    assert told(events, "confirm.request") == [] and "does not ask for a line break" in prompts[1]
+    assert checker.asked[0][0]["task"] == NOTE
+
+
+@pytest.mark.parametrize("verdict", ["asked", "unclear", ProviderError("down")])
+def test_a_line_break_that_may_be_wanted_still_needs_the_users_yes(monkeypatch, verdict):
+    for approved in (True, False):
+        lines, events, _, _ = run_task(
+            monkeypatch,
+            [["press return"], ['done "ok"']],
+            Checker(verdict),
+            text="start a new line",
+            approve=(approved,),
+        )
+        assert len(told(events, "confirm.request")) == 1 and ("press return" in lines) is approved
+
+
+def test_return_in_a_search_field_is_not_judged(monkeypatch):
+    checker = Checker("shown")
+    run_task(monkeypatch, [['type #2 "tents\\n"', 'done "Searched"']], checker, text="search tents", elements=NOTES)
+    assert all("typed_before" not in facts for facts, _ in checker.asked)
+
+
+@pytest.mark.parametrize("answer, code", [({"expired": True}, "no_answer"), ({}, "stopped")])
+def test_a_question_that_ran_out_of_time_is_told_apart_from_a_no(monkeypatch, answer, code):
+    turns = [["press return"]]
+    lines, events, _, end = run_task(
+        monkeypatch, turns, Checker("asked"), text="start a new line", approve=(False,), reply=answer
+    )
+    assert "press return" not in lines and end["state"] == "stopped"
+    assert [e["code"] for e in told(events, "error")] == [code]
