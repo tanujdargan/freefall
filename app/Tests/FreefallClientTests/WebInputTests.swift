@@ -43,11 +43,12 @@ import Testing
     }
 
     @Test func aScrollCountsOnlyWhenTheContentMoved() {
-        let still = CGPoint(x: 10, y: 80), before = [still, CGPoint(x: 10, y: 300), nil]
+        let still = CGPoint(x: 10, y: 80), down = CGSize(width: 0, height: 500), before = [still, CGPoint(x: 10, y: 300), nil]
         func marks(_ now: [CGPoint?]) -> [() -> CGPoint?] { now.map { p in { p } } }
-        #expect(Executor.moved(marks([still, CGPoint(x: 10, y: 120), nil]), from: before))  // a header that stays is no "no"
-        #expect(!Executor.moved(marks(before), from: before))
-        #expect(!Executor.moved(marks([nil, nil, still]), from: before))  // unreadable is no proof
+        #expect(Executor.moved(marks([still, CGPoint(x: 10, y: 120), nil]), from: before, by: down))  // a header that stays is no "no"
+        #expect(!Executor.moved(marks(before), from: before, by: down))
+        #expect(!Executor.moved(marks([still, CGPoint(x: 10, y: 400), nil]), from: before, by: down))  // the other way
+        #expect(!Executor.moved(marks([nil, nil, still]), from: before, by: down))  // unreadable is no proof
     }
 
     @Test func aPageScrollIsOneTryAndSendsAKeyOnlyToThePageItself() {
@@ -58,13 +59,44 @@ import Testing
                 ex.scrollSettleTimeout = 0
                 var did: [String] = [], y: CGFloat = 0
                 let page = Executor.WebPage(height: 1000, focused: { focused },
-                                            key: { did.append($0); if lands { y -= 700 }; return true },
-                                            show: { did.append("show \(Int($0))"); if lands { y -= 300 }; return true })
+                                            key: { did.append($0); if lands { y -= dy }; return true },
+                                            show: { did.append("show \(Int($0))"); if lands { y -= dy }; return true })
                 let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [{ CGPoint(x: 0, y: y) }])
                 #expect(did == [expected] && out.ok && poster.log.isEmpty)
                 #expect(out.observed["unverified"] == (lands ? nil : "true"))
             }
         }
+    }
+
+    final class Part {
+        var name: String, frame: CGRect, children: [Part], shows: Bool
+        weak var parent: Part?
+        init(_ name: String, _ y: CGFloat, _ height: CGFloat, shows: Bool = true, _ children: [Part] = []) {
+            self.name = name
+            self.shows = shows
+            self.children = children
+            frame = CGRect(x: 0, y: y, width: 100, height: height)
+            for c in children { c.parent = self }
+        }
+    }
+
+    @Test func theNextPartOutOfViewIsFoundInPageOrder() {
+        // As Chrome reports a long page: all that is out of view sits at the edge, with no height.
+        let start = Part("start", 400, 20)
+        let page = Part("page", 100, 900, [
+            Part("header", 100, 0, [Part("title", 100, 0)]),
+            Part("above", 100, 0, [Part("above first", 100, 0), Part("above last", 100, 0)]),
+            Part("main", 100, 900, [Part("lead", 200, 100), start, Part("last seen", 960, 40),
+                                    Part("next", 1000, 0, [Part("next first", 1000, 0, [Part("text", 1000, 0, shows: false)])]),
+                                    Part("far", 1000, 0)]),
+            Part("footer", 1000, 0),
+        ])
+        let tree = Executor.PageTree<Part>(children: { $0.children }, parent: { $0.parent }, same: { $0 === $1 }, frame: { $0.frame }, shows: { $0.shows })
+        let view = CGRect(x: 0, y: 100, width: 100, height: 900)
+        #expect(Executor.beyond(view, down: true, from: start, in: page, tree)?.name == "next first")
+        #expect(Executor.beyond(view, down: false, from: start, in: page, tree)?.name == "above last")
+        let short = Part("page", 100, 300, [Part("only", 150, 40)])
+        #expect(Executor.beyond(view, down: true, from: short, in: short, tree) == nil)
     }
 
     @Test func aPageThatCannotScrollIsAFailureAndUnreadableIsNotSuccess() {

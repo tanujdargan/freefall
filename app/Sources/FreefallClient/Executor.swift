@@ -591,7 +591,7 @@ public final class Executor {
         var observed: [String: String] = ["pid": String(pid)]
         // Nothing says whether the app took a posted button; Chrome's own window does not.
         if planned.contains(where: { $0.kind == .mouseDown }) { observed["unverified"] = "true" }
-        if case .scroll = cmd, !scrolled(marks, from: marked) { observed["unverified"] = "true" }
+        if case .scroll = cmd, !scrolled(marks, from: marked, by: scrollBy) { observed["unverified"] = "true" }
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
@@ -614,9 +614,12 @@ public final class Executor {
         var up = app.element(at: p)
         for _ in 0..<40 {
             guard let n = up else { break }
-            let bars = [kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute].compactMap { n.node($0) }
-            if !bars.isEmpty {
-                marks += bars.map { bar in { bar.value.flatMap(Double.init).map { CGPoint(x: 0, y: $0 * 100_000) } } }
+            let down = n.node(kAXVerticalScrollBarAttribute), across = n.node(kAXHorizontalScrollBarAttribute)
+            if down != nil || across != nil {  // 0 to 1, and it grows as the content moves back
+                marks.append {
+                    let y = down?.value.flatMap(Double.init), x = across?.value.flatMap(Double.init)
+                    return x == nil && y == nil ? nil : CGPoint(x: -(x ?? 0) * 100_000, y: -(y ?? 0) * 100_000)
+                }
                 break
             }
             up = n.parent
@@ -625,8 +628,8 @@ public final class Executor {
     }
 
     /// Whether the content moved. What cannot be read is never a yes.
-    func scrolled(_ marks: [() -> CGPoint?], from before: [CGPoint?]) -> Bool {
-        before.contains { $0 != nil } && waitUntil(scrollSettleTimeout) { Self.moved(marks, from: before) }
+    func scrolled(_ marks: [() -> CGPoint?], from before: [CGPoint?], by d: CGSize) -> Bool {
+        before.contains { $0 != nil } && waitUntil(scrollSettleTimeout) { Self.moved(marks, from: before, by: d) }
     }
 
     /// Nothing scrolled the page and nothing was sent.
@@ -638,7 +641,7 @@ public final class Executor {
         /// The page itself has keyboard focus: no field or control in it, no other page, not the address bar.
         var focused: () -> Bool
         var key: (String) -> Bool
-        /// Bring what lies this far down (or up) the page into view.
+        /// Bring the first thing below (or, for a negative number, above) the visible part into view.
         var show: (CGFloat) -> Bool
     }
 
@@ -649,7 +652,7 @@ public final class Executor {
     func scrollPage(_ page: WebPage, by d: CGSize, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
         let before = marks.map { $0() }, t = clock.now()
         func done(_ via: String) -> ExecOutcome {
-            ExecOutcome(ok: true, via: via, postedAt: t, observed: scrolled(marks, from: before) ? [:] : ["unverified": "true"],
+            ExecOutcome(ok: true, via: via, postedAt: t, observed: scrolled(marks, from: before, by: d) ? [:] : ["unverified": "true"],
                         planned: planned, cursor: cursor)
         }
         if held.isEmpty, d.height != 0, abs(d.width) < abs(d.height) {  // with a modifier a scroll means something else
@@ -664,7 +667,8 @@ public final class Executor {
 
     /// The web page under `p`.
     func webPage(_ app: AXNode, at p: CGPoint) -> WebPage? {
-        var node = app.elementOrDeepest(at: p)
+        let hit = app.elementOrDeepest(at: p)
+        var node = hit
         for _ in 0..<60 {
             guard let n = node, n.role != "AXWebArea" else { break }
             node = n.parent
@@ -676,35 +680,75 @@ public final class Executor {
                        focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
                        key: { self.postKey($0, to: web.pid) },
                        show: { dy in
-                           let y = dy > 0 ? max(view.midY + dy, view.maxY + 20) : min(view.midY + dy, view.minY - 20)
-                           guard let there = Self.nearest(in: web, to: CGPoint(x: p.x, y: y)),
-                                 there.actions.contains("AXScrollToVisible") else { return false }
+                           guard let hit, let there = Self.beyond(view, down: dy > 0, from: hit, in: web, Self.pageTree) else { return false }
                            return there.perform("AXScrollToVisible")
                        })
     }
 
-    /// The smallest element at or nearest to a point of a page, on screen or
-    /// not. Walks down by frames, so a long page is not read as a whole.
-    static func nearest(in root: AXNode, to p: CGPoint) -> AXNode? {
-        var node = root, best: AXNode?
-        for _ in 0..<40 {
-            let framed = node.children.compactMap { c in c.frame.map { (c, $0) } }.filter { $0.1.height >= 1 }
-            func gap(_ r: CGRect) -> CGFloat { max(r.minY - p.y, p.y - r.maxY, 0) * 1000 + max(r.minX - p.x, p.x - r.maxX, 0) }
-            guard let next = framed.min(by: { gap($0.1) < gap($1.1) })?.0 else { break }
-            best = next
-            node = next
+    /// Testable seam for `beyond`.
+    struct PageTree<Node> {
+        var children: (Node) -> [Node]
+        var parent: (Node) -> Node?
+        var same: (Node, Node) -> Bool
+        var frame: (Node) -> CGRect?
+        /// The element can be asked to show itself.
+        var shows: (Node) -> Bool
+    }
+
+    static var pageTree: PageTree<AXNode> {
+        PageTree(children: { $0.children }, parent: { $0.parent }, same: { CFEqual($0.element, $1.element) },
+                 frame: { $0.frame }, shows: { $0.actions.contains("AXScrollToVisible") })
+    }
+
+    /// The first element past the visible part of a page, in page order from
+    /// `start`. Never chosen by distance: Chrome reports everything out of view
+    /// at the edge of it, with no height. Chrome centres the element it shows,
+    /// so the page moves by about half its visible height.
+    static func beyond<Node>(_ view: CGRect, down: Bool, from start: Node, in root: Node, _ tree: PageTree<Node>, limit: Int = 1500) -> Node? {
+        var left = limit
+        func ordered(_ n: Node) -> [Node] { down ? tree.children(n) : tree.children(n).reversed() }
+        func search(_ n: Node, _ depth: Int) -> Node? {
+            guard left > 0, depth < 80 else { return nil }
+            left -= 1
+            let f = tree.frame(n)
+            if let f, down ? f.minY >= view.maxY - 1 : f.maxY <= view.minY + 1 {
+                // The smallest part of it that comes first: a long section would be centred as a whole.
+                var node = n, best = tree.shows(n) ? n : nil
+                for _ in 0..<40 {
+                    guard let next = ordered(node).first else { break }
+                    if tree.shows(next) { best = next }
+                    node = next
+                }
+                return best
+            }
+            if let f, f.height > 0, down ? f.maxY < view.maxY - 1 : f.minY > view.minY + 1 { return nil }  // all of it is in view
+            for c in ordered(n) { if let found = search(c, depth + 1) { return found } }
+            return nil
         }
-        return best
+        if let found = search(start, 0) { return found }
+        var node = start
+        for _ in 0..<80 {
+            guard !tree.same(node, root), let up = tree.parent(node) else { return nil }
+            var passed = false
+            for c in ordered(up) {
+                if passed, let found = search(c, 0) { return found }
+                if tree.same(c, node) { passed = true }
+            }
+            node = up
+        }
+        return nil
     }
 
     /// What stays in place while its content scrolls.
     static let scrollFrames: Set<String> = ["AXApplication", "AXWindow", "AXScrollArea", "AXScrollBar", "AXWebArea"]
 
-    /// One is enough: a page can keep a header or a sidebar in place.
-    static func moved(_ marks: [() -> CGPoint?], from before: [CGPoint?]) -> Bool {
+    /// One is enough: a page can keep a header or a sidebar in place. It must
+    /// have moved the way that was asked: scrolling down moves content up.
+    static func moved(_ marks: [() -> CGPoint?], from before: [CGPoint?], by d: CGSize) -> Bool {
         zip(marks, before).contains { mark, was in
             guard let was, let now = mark() else { return false }
-            return abs(now.x - was.x) >= 1 || abs(now.y - was.y) >= 1
+            return d.height > 0 && was.y - now.y >= 1 || d.height < 0 && now.y - was.y >= 1
+                || d.width > 0 && was.x - now.x >= 1 || d.width < 0 && now.x - was.x >= 1
         }
     }
 
