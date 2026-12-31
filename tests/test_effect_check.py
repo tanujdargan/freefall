@@ -9,10 +9,10 @@ import json
 
 import pytest
 
-from freefall.brain.effect import EffectChecker, already_in_front, asked_to_open, read_verdict
+from freefall.brain.effect import EffectChecker, already_in_front, asked_to_open, read_verdict, switches_tab
 from freefall.providers.base import ProviderError
 from freefall.providers.fake import FakeProvider
-from freefall.server.session import UNVERIFIED
+from freefall.server.session import UNVERIFIED, WRONG_TARGET
 from brain_host import as_brain_host
 from test_server import ack, client, send
 
@@ -34,8 +34,18 @@ class Checker(FakeProvider):
         yield json.dumps({"seen": "the first tab", "verdict": verdict})
 
 
-def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode="background", decider="local"):
-    """The lines the client was sent, everything it was told, the planner's prompts and the session's last task."""
+def run_task(
+    monkeypatch,
+    turns,
+    checker,
+    text="switch to the second tab",
+    mode="background",
+    decider="local",
+    elements=(),
+    approve=(True,),
+):
+    """The lines the client was sent, everything it was told, the planner's prompts and the session's last task.
+    `approve`: the user's answers to approval questions, in order (the last one again)."""
     as_brain_host(monkeypatch, "macos")
     prompts = []
 
@@ -48,12 +58,17 @@ def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode=
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
     monkeypatch.setattr("freefall.server.session.EffectChecker", lambda _: EffectChecker(checker))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    lines, events = [], []
+    lines, events, asked = [], [], 0
 
     async def run():
+        nonlocal asked
         async with client(mode, platform="macos") as (ws, s):
             s.cfg.provider, s.cfg.decider = "openrouter:test/planner", decider
             s.cfg.app_response_timeout_s = 0.05
+            if elements:
+                table = dict(table="t1", frame_seq=1, frame=[128, 96], elements=[*elements])
+                await send(ws, "ax.elements", **table)
+                await until_true(lambda: s.elements.latest is not None)
             await send(ws, "input.text.append", text=text)
             async with asyncio.timeout(20):
                 while True:
@@ -64,12 +79,24 @@ def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode=
                         lines.append(cmd["line"])
                         await ack(ws, cmd)
                     if event["type"] == "confirm.request":
-                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                        await send(
+                            ws,
+                            "confirm.reply",
+                            confirm_id=data["confirm_id"],
+                            approved=approve[min(asked, len(approve) - 1)],
+                        )
+                        asked += 1
                     if event["type"] == "task.updated" and data.get("state") in ("done", "stopped", "asked"):
                         return data
 
     end = asyncio.run(run())
     return lines, events, prompts, end
+
+
+async def until_true(ready):
+    async with asyncio.timeout(5):
+        while not ready():
+            await asyncio.sleep(0.01)
 
 
 def told(events, kind):
@@ -142,7 +169,9 @@ def test_an_open_nobody_could_judge_is_refused_and_one_that_is_needed_runs(monke
 
 def test_a_site_the_user_named_opens_without_a_question(monkeypatch):
     checker = Checker("shown")
-    lines, *_ = run_task(monkeypatch, [['open "https://example.com"', 'done "Opened"']], checker, text="visit example.com")
+    lines, *_ = run_task(
+        monkeypatch, [['open "https://example.com"', 'done "Opened"']], checker, text="visit example.com"
+    )
     assert 'open "https://example.com"' in lines and len(checker.asked) == 1  # only the ending was checked
 
 
@@ -192,3 +221,77 @@ def test_a_reply_that_cannot_be_read_is_asked_for_once_more():
     with pytest.raises(ValueError):
         asyncio.run(EffectChecker(checker).needs_open(task="t", target="Mail", front="", earlier="", now=None))
     assert len(checker.asked) == 2
+
+
+TABS = [
+    dict(n=1, role="AXRadioButton", title="Lighthouse", value="1", x=0, y=0, w=40, h=10),
+    dict(n=2, role="AXRadioButton", title="Honey bee", value="0", x=40, y=0, w=40, h=10),
+    dict(n=3, role="AXButton", title="Close", x=72, y=2, w=6, h=6),
+    dict(n=4, role="AXStaticText", title="Honey bee", x=44, y=2, w=20, h=6),
+]
+ZEBRA = "switch to the zebra tab"
+GONE = "There is no zebra tab."
+ROUTES = ["press #2", "focus #2", "click 60 5", "click 50 5", "press cmd+2", "press ctrl+tab"]
+
+
+@pytest.mark.parametrize("line", ROUTES)
+def test_a_missing_tab_is_not_replaced_by_another_and_is_no_success(monkeypatch, line):
+    checker = Checker("missing", "no_claim")
+    turns = [[line, 'open "Safari"', 'done "Switched"'], [f'say "{GONE}"']]
+    lines, events, prompts, end = run_task(monkeypatch, turns, checker, text=ZEBRA, elements=TABS)
+    assert lines == [f'say "{GONE}"'] and end["state"] == "stopped"
+    assert [e["text"] for e in told(events, "say")] == [GONE] and told(events, "error") == []
+    facts = checker.asked[0][0]
+    assert [(i["place"], i["title"], i["selected"]) for i in facts["items"]] == [
+        (1, "Lighthouse", True),
+        (2, "Honey bee", False),
+    ]
+    assert facts["item"] == ("unknown" if "+" in line else facts["items"][1])
+    assert "not among the tabs" in prompts[1]
+
+
+@pytest.mark.parametrize("verdict", ["missing", "unclear", ProviderError("down")])
+def test_nothing_else_is_touched_once_the_target_is_not_known(monkeypatch, verdict):
+    # The planner ignores the refusal and reaches for other things.
+    turns = [["press #2"], ["scroll 10 50 0 50"], ["click 10 60"], ["press cmd+l"], ['open "Safari"']]
+    lines, events, prompts, end = run_task(monkeypatch, turns, Checker(verdict), text=ZEBRA, elements=TABS)
+    assert lines == ["scroll 10 50 0 50"] and len(prompts) <= 5
+    assert end["state"] == "stopped" and [e["code"] for e in told(events, "error")] == ["not_found"]
+    assert "zebra" not in told(events, "error")[0]["message"].lower()
+
+
+def test_looking_around_between_refusals_does_not_go_on_forever(monkeypatch):
+    monkeypatch.setattr("freefall.config.DEFAULT_MAX_TURNS", 50)
+    turns = [t for n in range(1, 9) for t in (["press #2"], [f"scroll 10 50 0 {n}0"])]
+    _, events, prompts, _ = run_task(monkeypatch, turns, Checker("missing"), text=ZEBRA, elements=TABS)
+    assert len(prompts) == 3 and [e["code"] for e in told(events, "error")] == ["not_found"]
+
+
+def test_the_right_tab_is_pressed_after_a_wrong_or_missing_one(monkeypatch):
+    for first in ("other", "missing"):
+        turns = [["press #1"], ["press #2", 'done "Switched"']]
+        lines, _, _, end = run_task(
+            monkeypatch, turns, Checker(first, "intended", "shown"), text="switch to the honeybee tab", elements=TABS
+        )
+        assert lines[0] == "press #2" and end["state"] == "done"
+
+
+def test_a_tabs_close_button_is_not_a_choice_of_tab(monkeypatch):
+    checker = Checker("shown")
+    run_task(monkeypatch, [["click 75 5", 'done "Closed"']], checker, text="close the honey bee tab", elements=TABS)
+    assert all("items" not in facts for facts, _ in checker.asked)
+
+
+def test_using_something_else_is_a_failure_even_when_the_words_admit_it(monkeypatch):
+    words = "Switched to Honey bee, Zebra was not found"
+    turns = [["scroll 10 10 0 50", f'say "{words}"', f'done "{words}"']]
+    _, events, prompts, end = run_task(monkeypatch, turns, Checker("wrong"), text=ZEBRA)
+    assert end["state"] == "stopped" and len(prompts) == 1 and told(events, "say") == []
+    assert [(e["code"], e["message"]) for e in told(events, "error")] == [("wrong_target", WRONG_TARGET)]
+
+
+def test_shortcuts_that_change_tabs():
+    for keys in (["cmd", "1"], ["control", "tab"], ["control", "shift", "tab"], ["cmd", "shift", "]"]):
+        assert switches_tab(keys), keys
+    for keys in (["tab"], ["shift", "tab"], ["1"], ["cmd", "t"], ["cmd", "shift", "4"], ["cmd", "left"]):
+        assert not switches_tab(keys), keys

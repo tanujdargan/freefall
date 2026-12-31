@@ -205,6 +205,8 @@ def timed_out(text: str) -> bool:
     return "Timeout" in text or "timed out" in text or "time limit" in text
 
 
+WRONG_TARGET = "Something other than what you asked for was used. Check the screen."
+NOT_FOUND = "Could not find what you named, so nothing was chosen."
 UNVERIFIED = "Could not confirm that it worked. Check the screen."
 
 
@@ -238,6 +240,10 @@ def failure_message(result) -> str:
         text = "Stopped: " + (getattr(result, "stuck_reason", "") or "the same actions kept repeating without progress")
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
+    elif result.status == "wrong_target":
+        text = WRONG_TARGET
+    elif result.status == "not_found":
+        text = NOT_FOUND
     else:
         text = UNVERIFIED
     return text[:300]
@@ -1297,7 +1303,9 @@ class Session:
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
-                if result.status == "asked":
+                if result.missing:
+                    self.stopped.add(t.id)  # the user is told it is not there: an answer, not a success
+                elif result.status == "asked":
                     self.asked.add(t.id)
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
@@ -1305,7 +1313,11 @@ class Session:
                 message = failure_message(result)
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
-                why = f" ({redact(result.error)})" if result.status == "unverified" and result.error else ""
+                why = (
+                    f" ({redact(result.error)})"
+                    if result.status in ("unverified", "wrong_target", "not_found") and result.error
+                    else ""
+                )
                 log(f"task {t.id} {result.status}: {message}{why}")
                 if acted_before_failure:
                     message = "Some steps ran. Check before retrying."
