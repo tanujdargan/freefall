@@ -450,7 +450,12 @@ public final class Executor {
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
+            var scrollBy = CGSize.zero
+            if case .scroll(_, _, let dx, let dy) = cmd, let m = mapping {  // from screenshot pixels to points
+                scrollBy = CGSize(width: Double(dx) * m.display.widthPt / Double(m.shotW),
+                                  height: Double(dy) * m.display.heightPt / Double(m.shotH))
+            }
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, scrollBy: scrollBy)
         }
     }
 
@@ -498,7 +503,8 @@ public final class Executor {
         }
     }
 
-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
+                    scrollBy: CGSize = .zero) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -555,6 +561,10 @@ public final class Executor {
                     return requested.map { CFEqual($0.element, focused.element) } ?? true
                 }
             }
+        case .scroll:
+            if let p = cursor, let page = webPage(app, at: p) {
+                return scrollPage(page, by: scrollBy, marks: scrollMarks(pid, p), planned: planned, cursor: p)
+            }
         case .press(let keys) where keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
         default:
@@ -581,9 +591,7 @@ public final class Executor {
         var observed: [String: String] = ["pid": String(pid)]
         // Nothing says whether the app took a posted button; Chrome's own window does not.
         if planned.contains(where: { $0.kind == .mouseDown }) { observed["unverified"] = "true" }
-        if marked.contains(where: { $0 != nil }), !waitUntil(scrollSettleTimeout, { Self.moved(marks, from: marked) }) {
-            observed["unverified"] = "true"
-        }
+        if case .scroll = cmd, !scrolled(marks, from: marked) { observed["unverified"] = "true" }
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
@@ -601,7 +609,92 @@ public final class Executor {
                   !found.contains(where: { CFEqual($0.element, n.element) }) else { continue }
             found.append(n)
         }
-        return found.map { n in { n.frame?.origin } }
+        var marks: [() -> CGPoint?] = found.map { n in { n.frame?.origin } }
+        // The bar of the area the point is in moves even when nothing in it can be read.
+        var up = app.element(at: p)
+        for _ in 0..<40 {
+            guard let n = up else { break }
+            let bars = [kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute].compactMap { n.node($0) }
+            if !bars.isEmpty {
+                marks += bars.map { bar in { bar.value.flatMap(Double.init).map { CGPoint(x: 0, y: $0 * 100_000) } } }
+                break
+            }
+            up = n.parent
+        }
+        return marks
+    }
+
+    /// Whether the content moved. What cannot be read is never a yes.
+    func scrolled(_ marks: [() -> CGPoint?], from before: [CGPoint?]) -> Bool {
+        before.contains { $0 != nil } && waitUntil(scrollSettleTimeout) { Self.moved(marks, from: before) }
+    }
+
+    /// Nothing scrolled the page and nothing was sent.
+    static let pageScrollRefused = "background_scroll"
+
+    /// Testable seam for `scrollPage`.
+    struct WebPage {
+        var height: CGFloat
+        /// The page itself has keyboard focus: no field or control in it, no other page, not the address bar.
+        var focused: () -> Bool
+        var key: (String) -> Bool
+        /// Bring what lies this far down (or up) the page into view.
+        var show: (CGFloat) -> Bool
+    }
+
+    /// Scroll a web page in Background. Chrome drops a wheel posted to its
+    /// process, so none is sent: it could only arrive late and scroll twice.
+    /// One way is tried, once: Page Down when the page itself has focus, else
+    /// an element further down is asked to show itself.
+    func scrollPage(_ page: WebPage, by d: CGSize, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
+        let before = marks.map { $0() }, t = clock.now()
+        func done(_ via: String) -> ExecOutcome {
+            ExecOutcome(ok: true, via: via, postedAt: t, observed: scrolled(marks, from: before) ? [:] : ["unverified": "true"],
+                        planned: planned, cursor: cursor)
+        }
+        if held.isEmpty, d.height != 0, abs(d.width) < abs(d.height) {  // with a modifier a scroll means something else
+            if abs(d.height) >= page.height * 0.6, page.focused() {
+                if page.key(d.height > 0 ? "pagedown" : "pageup") { return done("pid-events") }
+            } else if page.show(d.height) {
+                return done("ax-scroll")
+            }
+        }
+        return ExecOutcome(ok: false, error: Self.pageScrollRefused, via: "none", planned: planned, cursor: cursor)
+    }
+
+    /// The web page under `p`.
+    func webPage(_ app: AXNode, at p: CGPoint) -> WebPage? {
+        var node = app.elementOrDeepest(at: p)
+        for _ in 0..<60 {
+            guard let n = node, n.role != "AXWebArea" else { break }
+            node = n.parent
+        }
+        guard let web = node, web.role == "AXWebArea", let whole = web.frame else { return nil }
+        let window = app.allWindows.lazy.compactMap(\.frame).first { $0.contains(p) }
+        let view = window.map { $0.intersection(whole) } ?? whole
+        return WebPage(height: view.height,
+                       focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
+                       key: { self.postKey($0, to: web.pid) },
+                       show: { dy in
+                           let y = dy > 0 ? max(view.midY + dy, view.maxY + 20) : min(view.midY + dy, view.minY - 20)
+                           guard let there = Self.nearest(in: web, to: CGPoint(x: p.x, y: y)),
+                                 there.actions.contains("AXScrollToVisible") else { return false }
+                           return there.perform("AXScrollToVisible")
+                       })
+    }
+
+    /// The smallest element at or nearest to a point of a page, on screen or
+    /// not. Walks down by frames, so a long page is not read as a whole.
+    static func nearest(in root: AXNode, to p: CGPoint) -> AXNode? {
+        var node = root, best: AXNode?
+        for _ in 0..<40 {
+            let framed = node.children.compactMap { c in c.frame.map { (c, $0) } }.filter { $0.1.height >= 1 }
+            func gap(_ r: CGRect) -> CGFloat { max(r.minY - p.y, p.y - r.maxY, 0) * 1000 + max(r.minX - p.x, p.x - r.maxX, 0) }
+            guard let next = framed.min(by: { gap($0.1) < gap($1.1) })?.0 else { break }
+            best = next
+            node = next
+        }
+        return best
     }
 
     /// What stays in place while its content scrolls.

@@ -76,17 +76,6 @@ public final class CGEventPoster: EventPoster {
         ev.flags = CGEventFlags(rawValue: flags)
     }
 
-    /// Events posted to a process skip the window server's hit test: without a
-    /// window number AppKit cannot route a click or a scroll.
-    func address(_ ev: CGEvent, to target: PostTarget, at point: CGPoint) {
-        guard case .process(let pid) = target, let wid = windowAt(pid, point) else { return }
-        ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
-        ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
-    }
-
-    /// Replaceable in tests.
-    var windowAt: (pid_t, CGPoint) -> CGWindowID? = { CGEventPoster.windowID(pid: $0, at: $1) }
-
     func deliver(_ ev: CGEvent, _ target: PostTarget) {
         switch target {
         case .system: ev.post(tap: .cghidEventTap)
@@ -129,7 +118,12 @@ public final class CGEventPoster: EventPoster {
             if e.kind == .mouseDown || e.kind == .mouseUp {
                 ev.setIntegerValueField(.mouseEventClickState, value: Int64(e.clickState))
             }
-            address(ev, to: target, at: point)
+            if case .process(let pid) = target, let wid = Self.windowID(pid: pid, at: point) {
+                // Events posted to a process skip the window server's hit test;
+                // without a window number AppKit cannot route the click.
+                ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
+                ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
+            }
             tag(ev, flags: e.flags)
             deliver(ev, target)
             lastPoint[target] = point
@@ -156,7 +150,6 @@ public final class CGEventPoster: EventPoster {
                 throw PostError.createFailed("scroll")
             }
             ev.location = point
-            address(ev, to: target, at: point)
             tag(ev, flags: e.flags)
             deliver(ev, target)
         }

@@ -483,7 +483,7 @@ def test_a_changed_frame_is_no_proof_when_the_client_saw_nothing_scroll(monkeypa
             await send(ws, "computer.command.results", results=[result])
             await page_moved(ws, s, "gray")
             err = await until(ws, "error", code="instant")
-            assert "nothing on screen moved" in err["message"]
+            assert "could not confirm" in err["message"]
 
     asyncio.run(run())
 

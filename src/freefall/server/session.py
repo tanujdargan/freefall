@@ -1374,6 +1374,7 @@ class Session:
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unconfirmed": "tried to scroll, but could not confirm that anything moved.",
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
@@ -1423,13 +1424,13 @@ class Session:
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    # Any change moves a frame (a video, a caret): the app's word that
-                    # its content stayed in place counts for more.
-                    moved = False if b.unconfirmed else await b.screen_moved()
+                    # Any change on screen moves a frame (a video, a caret): it is no
+                    # proof when the client did not see the content move.
+                    moved = None if b.unconfirmed else await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
-                status = "no_change" if moved is False else "unchecked"
+                status = "no_change" if moved is False else "unconfirmed" if b.unconfirmed else "unchecked"
                 why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])

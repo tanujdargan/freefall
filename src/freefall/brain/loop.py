@@ -2961,7 +2961,7 @@ class Brain:
 
     @property
     def unconfirmed(self) -> bool:
-        """The client looked and did not see the last action take effect."""
+        """The client could not tell that the last action took effect."""
         return self._unverified
 
     async def screen_moved(self) -> bool | None:

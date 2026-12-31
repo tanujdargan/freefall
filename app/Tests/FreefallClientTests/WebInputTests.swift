@@ -50,13 +50,33 @@ import Testing
         #expect(!Executor.moved(marks([nil, nil, still]), from: before))  // unreadable is no proof
     }
 
-    @Test func aScrollPostedToAnAppNamesItsWindowAsAClickDoes() throws {
-        let poster = CGEventPoster()
-        poster.windowAt = { _, _ in 7 }
-        let ev = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: -3, wheel2: 0, wheel3: 0))
-        poster.address(ev, to: .process(42), at: .zero)
-        #expect(ev.getIntegerValueField(CGEventPoster.windowUnderPointer) == 7)
-        #expect(ev.getIntegerValueField(CGEventPoster.windowThatCanHandle) == 7)
+    @Test func aPageScrollIsOneTryAndSendsAKeyOnlyToThePageItself() {
+        for (dy, focused, expected) in [(CGFloat(800), true, "pagedown"), (-800, true, "pageup"), (800, false, "show 800"),
+                                        (200, true, "show 200")] {
+            for lands in [true, false] {
+                let (ex, poster) = executor()
+                ex.scrollSettleTimeout = 0
+                var did: [String] = [], y: CGFloat = 0
+                let page = Executor.WebPage(height: 1000, focused: { focused },
+                                            key: { did.append($0); if lands { y -= 700 }; return true },
+                                            show: { did.append("show \(Int($0))"); if lands { y -= 300 }; return true })
+                let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [{ CGPoint(x: 0, y: y) }])
+                #expect(did == [expected] && out.ok && poster.log.isEmpty)
+                #expect(out.observed["unverified"] == (lands ? nil : "true"))
+            }
+        }
+    }
+
+    @Test func aPageThatCannotScrollIsAFailureAndUnreadableIsNotSuccess() {
+        let (ex, _) = executor()
+        ex.scrollSettleTimeout = 0
+        var keys = 0
+        var page = Executor.WebPage(height: 1000, focused: { false }, key: { _ in keys += 1; return true }, show: { _ in false })
+        #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: []).error == "background_scroll")
+        #expect(ex.scrollPage(page, by: CGSize(width: 800, height: 0), marks: []).error == "background_scroll")
+        #expect(keys == 0)
+        page.show = { _ in true }
+        #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: [{ nil }]).observed["unverified"] == "true")
     }
 
     @Test func fillingAOneLineFieldReplacesWhatItHeld() {
