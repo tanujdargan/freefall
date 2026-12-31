@@ -56,7 +56,7 @@ verdict, one of:
 - "unclear": you cannot tell."""
 
 CHOICE_PROMPT = """An assistant controls a computer for a user. It is about to choose one of several items: a browser tab, a tab of a window, or an option. Decide whether it is the one the task means.
-You get the task, the line it will send, the item that line chooses (unknown for a shortcut: work out which tab it leads to), the items there are in the order of the screen (place 1 is the first tab), and a screenshot.
+You get the task, the line it will send, the item that line chooses (unknown for a shortcut: work out which tab it leads to), the items there are in the order of the screen (place 1 is the first tab), and a screenshot. The list can be cut short: the screenshot may show more.
 
 Compare what the task names with the item's title. Speech recognition can misspell a name, and a title can be longer, shorter or in another language: the same subject counts. A position ("the second tab", "the other one") or a description counts too. A different subject never counts, even when it is the only item left.
 
@@ -66,7 +66,7 @@ Reply with only this JSON: {"verdict": "..."}
 verdict, one of:
 - "intended": the task means this item, even if it is selected already, or plainly needs it as a step without naming another.
 - "other": the task means another item that is there.
-- "missing": the task names an item, and none of the items is it.
+- "missing": the task names an item, and neither the items nor the screenshot show it.
 - "unclear": you cannot tell."""
 
 _ANSWERS = {

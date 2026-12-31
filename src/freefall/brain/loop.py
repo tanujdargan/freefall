@@ -3288,11 +3288,13 @@ class Brain:
             return None
         if answer == "missing":
             return (
-                "what the task names is not among the tabs or options. Do not choose another one in its place. If "
-                "you cannot see it anywhere, tell the user with say that it is not there, and stop."
+                "what the task names is not among the tabs or options listed. Do not choose another one in its "
+                "place. If you cannot see it anywhere, tell the user with say that you could not find it, and stop."
             )
         if answer == "other":
-            return "it is not the one the task means. Choose the one it names, or say with say that it is not there."
+            return (
+                "it is not the one the task means. Choose the one it names, or say with say that you could not find it."
+            )
         return "it could not be confirmed as the one the task means. Ask the user with say which one they want."
 
     def _earlier(self) -> str:
