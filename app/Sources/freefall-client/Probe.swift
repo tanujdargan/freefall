@@ -117,13 +117,13 @@ enum Probe {
         if let r = ScreenCapturer.appRegion(pid: a.processIdentifier, in: d) { d = r }
         let m = Displays.mapping(for: d)
         let t0 = Date()
-        var (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        var (entries, truncated, everyTab) = ElementReader.table(of: a, mapping: m)
         let first = Date().timeIntervalSince(t0) * 1000
         let t1 = Date()
-        (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        (entries, truncated, everyTab) = ElementReader.table(of: a, mapping: m)
         let warm = Date().timeIntervalSince(t1) * 1000
-        print(String(format: "frame %dx%d, %d elements%@, read %.0f ms (warm %.0f ms)", m.shotW, m.shotH, entries.count,
-                     truncated ? " (truncated)" : "", first, warm))
+        print(String(format: "frame %dx%d, %d elements%@%@, read %.0f ms (warm %.0f ms)", m.shotW, m.shotH, entries.count,
+                     truncated ? " (truncated)" : "", everyTab ? "" : " (tabs missing)", first, warm))
         for e in entries {
             let i = e.info
             let name = [i.title, i.label, i.placeholder, i.id].compactMap { $0 }.first ?? ""

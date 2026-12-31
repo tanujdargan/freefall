@@ -22,13 +22,14 @@ public enum ElementReader {
     }
 
     /// The numbered table for one frame: actionable and enabled first, at most `limit`.
+    /// `everyTab`: no tab of the app's windows is missing from it.
     public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit,
-                             shown: Shown? = nil) -> (entries: [ElementEntry<AXNode>], truncated: Bool)
+                             shown: Shown? = nil) -> (entries: [ElementEntry<AXNode>], truncated: Bool, everyTab: Bool)
     {
         // On the whole screen the app can be any app, however large its tree:
         // a slow one gives the elements read in time, marked truncated.
         let end = shown == nil ? nil : Date().addingTimeInterval(readBudget)
-        let (_, found) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, until: end)
+        let (_, found, everyTabRead) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, until: end)
         let late = end.map { Date() >= $0 } ?? false
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }
@@ -43,7 +44,9 @@ public enum ElementReader {
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
         }
         let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)
-        return (numbered, cut || late || found.count >= limit * 3)
+        let everyTab = everyTabRead && ElementOrdering.keepsTabs(numbered, of: entries)
+            && entries.filter { $0.info.role == "AXTab" }.count == found.filter { $0.1.role == "AXTab" }.count
+        return (numbered, cut || late || found.count >= limit * 3, everyTab)
     }
 
     /// Under the 0.3 s a turn waits for the table of its frame.

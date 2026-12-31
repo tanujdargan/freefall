@@ -77,7 +77,16 @@ from ..typed_text import remember as remember_typed
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
-from .effect import MAX_TABS, TAB_ROLES, EffectChecker, already_in_front, asked_to_open, switches_tab
+from .effect import (
+    MAX_TABS,
+    TAB_ROLES,
+    EffectChecker,
+    already_in_front,
+    asked_to_open,
+    said_by_user,
+    searches_tabs,
+    switches_tab,
+)
 from .effect import Verdict as EffectVerdict
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
@@ -147,6 +156,9 @@ BACKGROUND_OPENED = (
 # frame only): the roles the Rust clients (Windows, Linux) report.
 REFUTED_LIMIT = 3  # endings the screen contradicts before the task stops as unverified
 MAX_OPEN_CHECKS = 4  # different apps or links one task may ask about; more are refused
+MAX_REPEAT_CHECKS = 12  # links pressed again that are judged per run; more run like any other line
+LINK_ROLES = frozenset({"AXLink", "link"})
+STRIP_ROLES = frozenset({"AXButton", "AXPopUpButton", "AXMenuButton", "button"})
 MAX_BREAK_CHECKS = 6  # Return and typed line breaks judged per run
 TEXT_ROLES = {
     "AXTextField",
@@ -625,6 +637,9 @@ class Brain:
         self._closing: list[tuple[int, Command]] = []
         self._looks: dict[tuple, asyncio.Task] = {}  # lines that need a second look -> why not, or None
         self._breaks_checked = 0  # Return and line break lines judged in this run
+        self._wrote = False  # this run typed something outside a search field
+        self._links: dict[str, Frame] = {}  # links pressed in this run -> the screen before the last press
+        self._links_checked = 0
         self.unanswered = False  # an approval question ran out of time
         self._blocked_turns = 0  # turns refused since then, whatever ran in between
         self._blocked = False  # it is not there or nobody could tell: no action but looking around
@@ -1939,6 +1954,8 @@ class Brain:
             elif cmd.verb in draw.ALL_DRAW_VERBS:
                 self._drew = True
             self._note_typed(cmd, focused, sends is not None)
+            if link := self._link(cmd):
+                self._links[link] = frame
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
             if cmd.verb in MUTATING and (
@@ -2272,6 +2289,9 @@ class Brain:
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
+            tabs_complete=bool(
+                table and table.tabs_complete and any(e["role"] in TAB_ROLES for e in table.elements.values())
+            ),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
@@ -2679,6 +2699,7 @@ class Brain:
             parts = re.split(r"[\r\n]", text)
             self._typed = (self._typed + text)[-500:] if len(parts) == 1 else parts[-1]
             if not (focused and all(is_search_field(f) for f in focused)):
+                self._wrote = True
                 self._typed_since_click = (self._typed_since_click + text)[-500:]
         elif (v == "press" and RETURN_KEYS & set(a.get("keys", []))) or (v == "hold" and a.get("key") in RETURN_KEYS):
             self._typed = ""
@@ -3236,25 +3257,37 @@ class Brain:
             if choice is None:
                 return None
             tab, tabs = choice
+            finds = tab is None and not (cmd.verb == "press" and switches_tab(cmd.args["keys"]))
             line = cmd.as_written if tab is None else "switch to this tab"
-            # A cut-off list proves nothing about a tab it lacks.
-            complete = bool(tabs) and not self.table.truncated and len(tabs) < MAX_TABS
+            complete = self._every_tab_listed(tabs)
+            if finds and not complete:
+                return None  # a search is the way to a tab the list may lack
             key = ("tab", line, str(tab), str(tabs), complete)
-            ask = lambda: self._right_tab(line, tab, tabs, complete, frame)  # noqa: E731
+            ask = lambda: self._right_tab(line, tab, tabs, complete, frame, finds)  # noqa: E731
         if key not in self._looks or self._looks[key].cancelled():  # a turn that ended while it was asked
             self._looks[key] = asyncio.create_task(ask())
         return self._looks[key]
 
+    def _every_tab_listed(self, tabs: list[dict]) -> bool:
+        """A cut-off list proves nothing about a tab it lacks. The client
+        lists tabs first, so it can know them all when other elements were cut."""
+        if not tabs or len(tabs) >= MAX_TABS:
+            return False
+        known = self.table.tabs_complete
+        return not self.table.truncated if known is None else known
+
     def _tab_choice(self, cmd: Command) -> tuple[dict | None, list[dict]] | None:
         """(the tab this line switches to, every tab listed); the first is
-        None for a shortcut. None: the line switches to none."""
+        None for a shortcut, a tab search or another button beside the tabs,
+        where a browser keeps that search. None: the line is about no tab."""
         every = [el for el in (self.table.elements.values() if self.table else ()) if el["role"] in TAB_ROLES]
         every.sort(key=lambda el: (el["y"], el["x"]))  # "the second tab" counts as the eye does
         tabs = [
             {"place": n, "title": element_name(el), "selected": el.get("value") == "1"} for n, el in enumerate(every, 1)
         ]
         if cmd.verb == "press":
-            return (None, tabs[:MAX_TABS]) if switches_tab(cmd.args["keys"]) else None
+            keys = cmd.args["keys"]
+            return (None, tabs[:MAX_TABS]) if switches_tab(keys) or searches_tabs(keys) else None
         el = None
         if cmd.verb in ("el_press", "el_focus"):
             el = cmd.args.get("element")
@@ -3265,7 +3298,14 @@ class Brain:
                 # The tab's own label can be the smallest thing under the point; its Close button is no choice.
                 on = [e for e in every if e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]]
                 el = on[0] if on else None
-        if not isinstance(el, dict) or el.get("role") not in TAB_ROLES:
+        if not isinstance(el, dict):
+            return None
+        if el.get("role") in STRIP_ROLES:
+            x, y = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+            row = [e for e in every if e["y"] <= y < e["y"] + e["h"]]
+            beside = row and not any(e["x"] <= x < e["x"] + e["w"] for e in row)  # not a tab's own Close button
+            return (None, tabs[:MAX_TABS]) if beside else None
+        if el.get("role") not in TAB_ROLES:
             return None
         tab = next((i for i, e in zip(tabs, every) if e is el or e == el), {"title": element_name(el)})
         return tab, tabs[:MAX_TABS]
@@ -3292,9 +3332,11 @@ class Brain:
         )
 
     async def _right_tab(
-        self, line: str, tab: dict | None, tabs: list[dict], complete: bool, frame: Frame
+        self, line: str, tab: dict | None, tabs: list[dict], complete: bool, frame: Frame, finds: bool
     ) -> str | None:
-        """Why this tab must not be chosen, or None when it is the one."""
+        """Why this tab must not be chosen, or None when it is the one.
+        `finds`: the line chooses none itself (a tab search, a new tab), so
+        only a tab known to be missing speaks against it."""
         verdict = await self._checked(
             "tab",
             self.checker.right_tab(
@@ -3308,6 +3350,8 @@ class Brain:
             ),
         )
         answer = verdict.answer if verdict is not None else ""
+        if finds and answer != "missing":
+            return None if answer else "it could not be checked. Every open tab is listed: choose one of those."
         if answer != "other":
             # Not there, or not known to be: nothing else is touched until the right one is found.
             self._blocked = answer != "intended"
@@ -3331,6 +3375,8 @@ class Brain:
         frame = self.ring.newest()
         look = self._second_look(cmd, frame) if frame is not None else None
         why = await look if look is not None else None
+        if why is None and not self._blocked:
+            why = await self._pressed_before(cmd)
         if self._blocked and why is None and cmd.verb in MUTATING - {"scroll"}:
             why = "what the task names has not been found. Do nothing else: tell the user with say, and stop."
         if why is None:
@@ -3338,12 +3384,55 @@ class Brain:
         self._refuse_line(cmd, timing, assessment, why)
         return True
 
+    def _link(self, cmd: Command) -> str:
+        """The name of the link this line presses, or ""."""
+        el = None
+        if cmd.verb == "el_press":
+            el = cmd.args.get("element")
+        elif cmd.verb in ("click", "double") and "x" in cmd.args and self.table is not None:
+            x, y = cmd.args["x"], cmd.args["y"]
+            el = self._hit(x, y)
+            if el is not None and el["role"] not in ACTIONABLE:  # the link's own text
+                links = (e for e in self.table.elements.values() if e["role"] in LINK_ROLES and not e.get("covered"))
+                el = next((e for e in links if e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]), None)
+        return element_name(el) if isinstance(el, dict) and el.get("role") in LINK_ROLES else ""
+
+    async def _pressed_before(self, cmd: Command) -> str | None:
+        """Why a link that already ran in this task must not be pressed again,
+        or None. `_repeats` sees only whole turns that are the same, so a
+        drawing or a look in between hides a second press. Judged when the
+        line is about to run, from the screen the lines before it left."""
+        link = self._link(cmd)
+        before, frame = self._links.get(link), self.ring.newest()
+        if before is None or frame is None or self._links_checked >= MAX_REPEAT_CHECKS:
+            return None
+        self._links_checked += 1
+        verdict = await self._checked(
+            "repeat",
+            self.checker.needs_repeat(
+                task=self.task,
+                link=link,
+                lines=self.confirmed[-12:],
+                earlier=self._earlier(),
+                before=before,
+                now=frame,
+            ),
+        )
+        if verdict is not None and verdict.answer == "needed":
+            return None
+        return (
+            "a link with that name already ran in this task, and nothing shows that another press is needed. Look at "
+            "the new screenshot. If the task is finished, end it. If not, do the next step."
+        )
+
     async def _refused_break(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
         """True when this Return or typed line break was refused because the
         task does not ask for one. Asked only where a stray one matters: the
         user would have to approve it, or it lands in a text of several
-        lines. No clear answer changes nothing: the gate decides as before."""
-        if self.checker is None or self._breaks_checked >= MAX_BREAK_CHECKS or self._stopping() or self.refuses(cmd):
+        lines. No clear answer changes nothing: the gate decides as before.
+        But a break before anything was typed ends no text of the task, so it
+        needs the user's own words that ask for it."""
+        if self.checker is None or self._stopping() or self.refuses(cmd):
             return False
         focused = self._focus_at.get(id(cmd))
         ret = self._return_send(cmd, self._focused() if focused is None else focused)
@@ -3354,12 +3443,14 @@ class Brain:
             return False
         text = cmd.args.get("text", "")
         multiline = any(f.get("role") in MULTILINE_ROLES for f in fields)
-        if not multiline and text == text.lstrip("\r\n"):
+        leads = text != text.lstrip("\r\n")
+        if not multiline and not leads:
             assessed = await assessment if assessment is not None else None
             if assessed is None or assessed.action != "confirm":
                 return False
+        first = not self._wrote and (leads or (multiline and not text))
         frame = self.ring.newest()
-        if frame is None or self._stopping():
+        if frame is None or self._stopping() or (self._breaks_checked >= MAX_BREAK_CHECKS and not first):
             return False
         self._breaks_checked += 1
         verdict = await self._checked(
@@ -3373,7 +3464,11 @@ class Brain:
                 now=frame,
             ),
         )
-        if verdict is None or verdict.answer != "not_asked":
+        if first:
+            asked = verdict is not None and verdict.answer == "asked"
+            if asked and said_by_user(verdict.words, f"{self.task}\n{self._earlier()}", text):
+                return False
+        elif verdict is None or verdict.answer != "not_asked":
             return False
         self._refuse_line(
             cmd,

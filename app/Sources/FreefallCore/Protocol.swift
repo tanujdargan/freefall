@@ -321,13 +321,18 @@ public struct AXElements: Codable, Equatable, Sendable {
     public var frame: [Int]  // [w, h] of the frame the rects are in
     public var elements: [AXElementInfo]?
     public var truncated: Bool?
+    /// Whether every tab of the app's windows is listed, even when other elements were cut.
+    public var tabs_complete: Bool?
     public var unchanged: Bool?
-    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
+    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, tabsComplete: Bool? = nil,
+                unchanged: Bool? = nil)
+    {
         self.table = table
         frame_seq = frameSeq
         self.frame = frame
         self.elements = elements
         self.truncated = truncated
+        tabs_complete = tabsComplete
         self.unchanged = unchanged
     }
 }

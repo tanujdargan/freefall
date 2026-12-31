@@ -66,7 +66,8 @@ public struct ElementEntry<Ref> {
 public struct PagesLast<Node> {
     var stack: [Node]
     var pages: [Node] = []
-    var readingPages = false
+    /// Everything outside the pages has been read.
+    public private(set) var readingPages = false
 
     public init(_ roots: [Node]) { stack = roots }
 
@@ -122,6 +123,12 @@ public enum ElementOrdering {
             out[i].info.enabled = out[i].snapshot.enabled ? nil : false
         }
         return (out, items.count > out.count)
+    }
+
+    /// `numbered` kept every tab of `items`.
+    public static func keepsTabs<Ref>(_ numbered: [ElementEntry<Ref>], of items: [ElementEntry<Ref>]) -> Bool {
+        func tabs(_ list: [ElementEntry<Ref>]) -> Int { list.filter { $0.info.role == "AXTab" }.count }
+        return tabs(numbered) == tabs(items)
     }
 
     /// Same elements, same names, same rects: the brain's table still holds.

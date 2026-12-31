@@ -50,14 +50,17 @@ public enum AXSearch {
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+        let (name, found, _) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
         return (name, found.map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
-    /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
-        guard let a, let m = mapping else { return (nil, []) }
+    /// each listed element with its AX handle, and whether every tab of the
+    /// windows is among them.
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, until: Date? = nil)
+        -> (String?, [(AXNode, AXElementInfo)], everyTab: Bool)
+    {
+        guard let a, let m = mapping else { return (nil, [], false) }
         let root = AXNode.application(pid: a.processIdentifier)
         // Chrome lists nothing inside its pages until something asks the app
         // itself for its role: the walk below starts at the windows, so a
@@ -65,7 +68,7 @@ public enum AXSearch {
         // gets no more reads: each would wait for seconds.
         AXUIElementSetMessagingTimeout(root.element, Float(ElementReader.readBudget))
         var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root.element, kAXRoleAttribute as CFString, &role) != .cannotComplete else { return (a.localizedName, []) }
+        guard AXUIElementCopyAttributeValue(root.element, kAXRoleAttribute as CFString, &role) != .cannotComplete else { return (a.localizedName, [], false) }
         AXUIElementSetMessagingTimeout(root.element, 0)  // back to the default
         var out: [(AXNode, AXElementInfo)] = []
         let windows = root.allWindows
@@ -84,8 +87,12 @@ public enum AXSearch {
         walk.push(transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) })
         var seen = 0
         var visited: Set<AXUIElement> = []  // a web table lists each cell under its row and under its column
-        while let node = walk.next(), seen < maxNodes, out.count < limit,
-              until.map({ Date() < $0 }) ?? true {
+        var everyTab = true
+        while let node = walk.next() {
+            guard seen < maxNodes, out.count < limit, until.map({ Date() < $0 }) ?? true else {
+                if !walk.readingPages { everyTab = false }
+                break
+            }
             seen += 1
             let (n, ancestor, dialog, inherited, isRoot) = node
             // An open container is walked once, from its own entry: not again
@@ -109,6 +116,7 @@ public enum AXSearch {
             }
             let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
             let title = n.title, label = n.label
+            let listed = out.count
             if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1, let r = shotRect(f, m) {
                 let id = n.identifier
                 let placeholder = n.string("AXPlaceholderValue") ?? ""
@@ -124,6 +132,8 @@ public enum AXSearch {
                                                  dialog: dialog.nilIfEmpty, layer: layer)))
                 }
             }
+            // A tab that is off the frame or has no name.
+            if !walk.readingPages, out.count == listed, reportedRole(role: role, subrole: subrole) == "AXTab" { everyTab = false }
             // Text fields and buttons rarely hold more actionable children.
             if !AXNode.textRoles.contains(role) {
                 let own = title.isEmpty ? label : title
@@ -132,7 +142,7 @@ public enum AXSearch {
                 walk.push(n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return (a.localizedName, out)
+        return (a.localizedName, out, everyTab)
     }
 
     /// An AX frame (global points) in screenshot pixels, clipped to the

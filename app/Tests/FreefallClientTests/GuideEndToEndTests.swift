@@ -105,10 +105,10 @@ import UniformTypeIdentifiers
                                      heightPt: window.height, scale: 2)
         let mapping = Mapping(shotW: Int(window.width * 2), shotH: Int(window.height * 2), display: region)
         // A just-launched app builds its accessibility tree a moment after its window.
-        var (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+        var (entries, truncated, _) = ElementReader.table(of: app, mapping: mapping)
         for _ in 0..<50 where !entries.contains(where: { $0.info.id == "search-field" }) {
             try await Task.sleep(nanoseconds: 100_000_000)
-            (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            (entries, truncated, _) = ElementReader.table(of: app, mapping: mapping)
         }
         let field = try #require(entries.first { $0.info.id == "search-field" }, "FixtureApp's element table: \(entries.map(\.info))")
         let valueBefore = field.ref.value ?? ""
@@ -153,7 +153,7 @@ import UniformTypeIdentifiers
         let w = mapping.shotW, h = mapping.shotH
         s.sendFrame(CapturedFrame(jpeg: try jpeg(width: w, height: h), seq: 1, ts: s.clock.now(), width: w, height: h,
                                   display: region, changedRect: [0, 0, w, h], cropped: true, windows: 1))
-        s.publishTable(seq: 1, mapping: mapping, entries: entries, truncated: truncated)
+        s.publishTable(seq: 1, mapping: mapping, entries: entries, truncated: truncated, everyTab: true)
         try await Task.sleep(nanoseconds: 200_000_000)
         s.sendText("where do I search")
         await waitUntil(15) { finished }
