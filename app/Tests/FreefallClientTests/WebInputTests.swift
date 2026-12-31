@@ -53,7 +53,7 @@ import Testing
 
     @Test func aPageScrollIsOneTryAndSendsAKeyOnlyToThePageItself() {
         for (dy, focused, expected) in [(CGFloat(800), true, "pagedown"), (-800, true, "pageup"), (800, false, "show 800"),
-                                        (200, true, "show 200")] {
+                                        (490, true, "pagedown"), (200, true, "show 200")] {
             for lands in [true, false] {
                 let (ex, poster) = executor()
                 ex.scrollSettleTimeout = 0
@@ -80,23 +80,47 @@ import Testing
         }
     }
 
-    @Test func theNextPartOutOfViewIsFoundInPageOrder() {
-        // As Chrome reports a long page: all that is out of view sits at the edge, with no height.
-        let start = Part("start", 400, 20)
-        let page = Part("page", 100, 900, [
-            Part("header", 100, 0, [Part("title", 100, 0)]),
-            Part("above", 100, 0, [Part("above first", 100, 0), Part("above last", 100, 0)]),
-            Part("main", 100, 900, [Part("lead", 200, 100), start, Part("last seen", 960, 40),
-                                    Part("next", 1000, 0, [Part("next first", 1000, 0, [Part("text", 1000, 0, shows: false)])]),
-                                    Part("far", 1000, 0)]),
-            Part("footer", 1000, 0),
-        ])
+    let view = CGRect(x: 0, y: 100, width: 100, height: 900)
+
+    func beyond(_ down: Bool, from start: Part, in page: Part) -> String? {
         let tree = Executor.PageTree<Part>(children: { $0.children }, parent: { $0.parent }, same: { $0 === $1 }, frame: { $0.frame }, shows: { $0.shows })
-        let view = CGRect(x: 0, y: 100, width: 100, height: 900)
-        #expect(Executor.beyond(view, down: true, from: start, in: page, tree)?.name == "next first")
-        #expect(Executor.beyond(view, down: false, from: start, in: page, tree)?.name == "above last")
-        let short = Part("page", 100, 300, [Part("only", 150, 40)])
-        #expect(Executor.beyond(view, down: true, from: short, in: short, tree) == nil)
+        return Executor.beyond(view, down: down, from: start, in: page, tree)?.name
+    }
+
+    /// As Chrome reports a scrolled page: all that is out of view sits at the
+    /// edge with no height, and the container is one point high at the top.
+    @Test func theNextPartOutOfViewIsFoundInPageOrder() {
+        let start = Part("start", 400, 20), contents = Part("contents", 120, 20)
+        let page = Part("page", 100, 900, [
+            Part("everything", 100, 1, [
+                Part("title", 100, 0), contents,
+                Part("main", 100, 1, [
+                    Part("intro", 100, 0), Part("just above", 100, 0),
+                    Part("lead", 130, 100), start, Part("low", 900, 40),
+                    Part("next", 1000, 0, [Part("just below", 1000, 0)]), Part("far", 1000, 0),
+                ]),
+                Part("page end", 1000, 0),
+            ]),
+        ])
+        #expect(beyond(true, from: start, in: page) == "just below")
+        #expect(beyond(false, from: start, in: page) == "just above")
+    }
+
+    @Test func aJumpInPageOrderIsNotFollowed() {
+        // Nothing in view reaches the top edge, so what comes before may be anywhere above.
+        let start = Part("start", 700, 20)
+        let page = Part("page", 100, 900, [Part("top of the page", 100, 0), start, Part("last", 960, 20)])
+        #expect(beyond(false, from: start, in: page) == nil)
+        #expect(beyond(true, from: start, in: page) == nil)  // the end of the page is in view
+    }
+
+    @Test func aScrollStartsFromTextInTheMiddleColumn() {
+        let p = CGPoint(x: 5, y: 500), text = CGRect(x: 40, y: 540, width: 20, height: 20)
+        func pick(_ hit: (CGPoint) -> (String, Bool, CGRect?)?) -> String? { Executor.textInView(view, near: p, hit: hit) }
+        #expect(pick { q in text.contains(q) ? ("text", true, text) : ("page", false, view) } == nil)  // no point falls on it
+        let line = CGRect(x: 40, y: 590, width: 20, height: 40)
+        #expect(pick { q in line.contains(q) ? ("text", true, line) : ("page", false, view) } == "text")
+        #expect(pick { _ in ("old", true, CGRect(x: 40, y: 0, width: 20, height: 5)) } == nil)  // a frame from before the last scroll
     }
 
     @Test func aPageThatCannotScrollIsAFailureAndUnreadableIsNotSuccess() {

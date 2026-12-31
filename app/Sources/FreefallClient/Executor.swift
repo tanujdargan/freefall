@@ -643,6 +643,8 @@ public final class Executor {
         var key: (String) -> Bool
         /// Bring the first thing below (or, for a negative number, above) the visible part into view.
         var show: (CGFloat) -> Bool
+        /// Where its content is now, besides what is around the point.
+        var marks: [() -> CGPoint?] = []
     }
 
     /// Scroll a web page in Background. Chrome drops a wheel posted to its
@@ -650,13 +652,14 @@ public final class Executor {
     /// One way is tried, once: Page Down when the page itself has focus, else
     /// an element further down is asked to show itself.
     func scrollPage(_ page: WebPage, by d: CGSize, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
+        let marks = marks + page.marks
         let before = marks.map { $0() }, t = clock.now()
         func done(_ via: String) -> ExecOutcome {
             ExecOutcome(ok: true, via: via, postedAt: t, observed: scrolled(marks, from: before, by: d) ? [:] : ["unverified": "true"],
                         planned: planned, cursor: cursor)
         }
         if held.isEmpty, d.height != 0, abs(d.width) < abs(d.height) {  // with a modifier a scroll means something else
-            if abs(d.height) >= page.height * 0.6, page.focused() {
+            if abs(d.height) >= page.height * 0.3, page.focused() {
                 if page.key(d.height > 0 ? "pagedown" : "pageup") { return done("pid-events") }
             } else if page.show(d.height) {
                 return done("ax-scroll")
@@ -667,8 +670,7 @@ public final class Executor {
 
     /// The web page under `p`.
     func webPage(_ app: AXNode, at p: CGPoint) -> WebPage? {
-        let hit = app.elementOrDeepest(at: p)
-        var node = hit
+        var node = app.elementOrDeepest(at: p)
         for _ in 0..<60 {
             guard let n = node, n.role != "AXWebArea" else { break }
             node = n.parent
@@ -676,13 +678,29 @@ public final class Executor {
         guard let web = node, web.role == "AXWebArea", let whole = web.frame else { return nil }
         let window = app.allWindows.lazy.compactMap(\.frame).first { $0.contains(p) }
         let view = window.map { $0.intersection(whole) } ?? whole
+        let start = Self.textInView(view, near: p) { q in app.element(at: q).map { ($0, $0.children.isEmpty, $0.frame) } }
         return WebPage(height: view.height,
                        focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
                        key: { self.postKey($0, to: web.pid) },
                        show: { dy in
-                           guard let hit, let there = Self.beyond(view, down: dy > 0, from: hit, in: web, Self.pageTree) else { return false }
+                           guard let start, let there = Self.beyond(view, down: dy > 0, from: start, in: web, Self.pageTree) else { return false }
                            return there.perform("AXScrollToVisible")
-                       })
+                       },
+                       marks: start.map { n in [{ n.frame?.origin }] } ?? [])
+    }
+
+    /// Something in the middle column to start from: a sidebar can stay in
+    /// place, and what comes before it in page order is the top of the page.
+    /// Only an element without parts whose frame holds the point asked about
+    /// counts: any other answer is a container, or from before the last scroll.
+    static func textInView<Node>(_ view: CGRect, near p: CGPoint, hit: (CGPoint) -> (Node, Bool, CGRect?)?) -> Node? {
+        for x in [view.midX, view.midX - view.width / 8, view.midX + view.width / 8, p.x] {
+            for part in [0.5, 0.44, 0.56, 0.38, 0.62, 0.3, 0.7] {
+                let q = CGPoint(x: x, y: view.minY + view.height * part)
+                if let (node, leaf, frame) = hit(q), leaf, let frame, frame.contains(q), frame.height < view.height / 2 { return node }
+            }
+        }
+        return nil
     }
 
     /// Testable seam for `beyond`.
@@ -701,31 +719,33 @@ public final class Executor {
     }
 
     /// The first element past the visible part of a page, in page order from
-    /// `start`. Never chosen by distance: Chrome reports everything out of view
-    /// at the edge of it, with no height. Chrome centres the element it shows,
-    /// so the page moves by about half its visible height.
+    /// `start`, an element in view. Never chosen by distance: Chrome reports
+    /// everything out of view at the edge of it, with no height. Only elements
+    /// without parts are judged: Chrome gives the container of a scrolled page
+    /// as one point high at the top edge. What comes just before it in page
+    /// order must reach near that edge, or the page order jumps (a sidebar, a
+    /// header) and it can be far away. Chrome centres what it shows, so the
+    /// page moves by about half its visible height.
     static func beyond<Node>(_ view: CGRect, down: Bool, from start: Node, in root: Node, _ tree: PageTree<Node>, limit: Int = 1500) -> Node? {
         var left = limit
+        guard var seen = tree.frame(start) else { return nil }
         func ordered(_ n: Node) -> [Node] { down ? tree.children(n) : tree.children(n).reversed() }
         func search(_ n: Node, _ depth: Int) -> Node? {
             guard left > 0, depth < 80 else { return nil }
             left -= 1
-            let f = tree.frame(n)
-            if let f, down ? f.minY >= view.maxY - 1 : f.maxY <= view.minY + 1 {
-                // The smallest part of it that comes first: a long section would be centred as a whole.
-                var node = n, best = tree.shows(n) ? n : nil
-                for _ in 0..<40 {
-                    guard let next = ordered(node).first else { break }
-                    if tree.shows(next) { best = next }
-                    node = next
-                }
-                return best
+            let parts = ordered(n)
+            guard parts.isEmpty else {
+                for c in parts { if let found = search(c, depth + 1) { return found } }
+                return nil
             }
-            if let f, f.height > 0, down ? f.maxY < view.maxY - 1 : f.minY > view.minY + 1 { return nil }  // all of it is in view
-            for c in ordered(n) { if let found = search(c, depth + 1) { return found } }
+            guard let f = tree.frame(n) else { return nil }
+            if down ? f.minY >= view.maxY - 1 : f.maxY <= view.minY + 1 {
+                let gap = down ? view.maxY - seen.maxY : seen.minY - view.minY
+                return gap <= view.height * 0.35 && tree.shows(n) ? n : nil
+            }
+            if f.height > 1, f.intersects(view) { seen = f }
             return nil
         }
-        if let found = search(start, 0) { return found }
         var node = start
         for _ in 0..<80 {
             guard !tree.same(node, root), let up = tree.parent(node) else { return nil }
