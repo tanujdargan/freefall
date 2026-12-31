@@ -565,8 +565,10 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// The user said yes to this line. The client types into a password
     /// field only with it (`secure_field` otherwise).
     public var confirmed: Bool?
+    /// A scroll by less than a page was asked for: never a whole page instead.
+    public var partial: Bool?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil, confirmed: Bool? = nil) {
+                axOnly: Bool? = nil, confirmed: Bool? = nil, partial: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
@@ -574,6 +576,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.element = element
         self.ax_only = axOnly
         self.confirmed = confirmed
+        self.partial = partial
     }
 }
 

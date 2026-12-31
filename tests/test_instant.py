@@ -504,6 +504,22 @@ def test_a_scroll_by_one_page_is_not_noted_as_the_amount_in_the_line(monkeypatch
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("text, partial", [("scroll down half a page", True), ("scroll down", False)])
+def test_the_client_is_told_when_less_than_a_page_was_asked_for(monkeypatch, text, partial):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            await send(ws, "input.text.append", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c.get("partial", False) is partial
+            result = dict(cmd_id=c["cmd_id"], at=1, ok=False, error="background_scroll_partial")
+            await send(ws, "computer.command.results", results=[result])
+            assert "a full page at a time" in (await until(ws, "error", code="instant"))["message"]
+
+    asyncio.run(run())
+
+
 def test_a_page_that_has_no_focus_tells_the_user_what_to_do(monkeypatch):
     NoNetwork(monkeypatch)
 

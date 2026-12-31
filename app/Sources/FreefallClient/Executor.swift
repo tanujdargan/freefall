@@ -329,7 +329,7 @@ public final class Executor {
 
     /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
     /// Without it, typing into a password field is refused (`secure_field`).
-    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false) -> ExecOutcome {
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, partial: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -450,12 +450,7 @@ public final class Executor {
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            var scrollBy = CGSize.zero
-            if case .scroll(_, _, let dx, let dy) = cmd, let m = mapping {  // from screenshot pixels to points
-                scrollBy = CGSize(width: Double(dx) * m.display.widthPt / Double(m.shotW),
-                                  height: Double(dy) * m.display.heightPt / Double(m.shotH))
-            }
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, scrollBy: scrollBy)
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, partial: partial)
         }
     }
 
@@ -504,7 +499,7 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    scrollBy: CGSize = .zero) -> ExecOutcome {
+                    partial: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -561,9 +556,9 @@ public final class Executor {
                     return requested.map { CFEqual($0.element, focused.element) } ?? true
                 }
             }
-        case .scroll:
+        case .scroll(_, _, let dx, let dy):
             if let p = cursor, let page = webPage(app, at: p) {
-                return scrollPage(page, by: scrollBy, marks: scrollMarks(pid, p), planned: planned, cursor: p)
+                return scrollPage(page, by: CGSize(width: dx, height: dy), partial: partial, marks: scrollMarks(pid, p), planned: planned, cursor: p)
             }
         case .press(let keys) where keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
@@ -591,7 +586,7 @@ public final class Executor {
         var observed: [String: String] = ["pid": String(pid)]
         // Nothing says whether the app took a posted button; Chrome's own window does not.
         if planned.contains(where: { $0.kind == .mouseDown }) { observed["unverified"] = "true" }
-        if case .scroll = cmd, !scrolled(marks, from: marked, by: scrollBy) { observed["unverified"] = "true" }
+        if case .scroll(_, _, let dx, let dy) = cmd, !scrolled(marks, from: marked, by: CGSize(width: dx, height: dy)) { observed["unverified"] = "true" }
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
@@ -634,10 +629,13 @@ public final class Executor {
 
     /// Nothing scrolled the page and nothing was sent.
     static let pageScrollRefused = "background_scroll"
+    /// Less than a page was asked for, and only a whole page can be scrolled.
+    static let partialScrollRefused = "background_scroll_partial"
+    /// Screenshot pixels: a plain "scroll down" is 360, "a little" 120.
+    static let leastPageScroll: CGFloat = 300
 
     /// Testable seam for `scrollPage`.
     struct WebPage {
-        var height: CGFloat
         /// The page itself has keyboard focus: no field or control in it, no other page, not the address bar.
         var focused: () -> Bool
         var key: (String) -> Bool
@@ -648,15 +646,16 @@ public final class Executor {
     /// Scroll a web page in Background by one page. Chrome drops a wheel
     /// posted to its process, so none is sent, and out of view it reports no
     /// positions to scroll by. Page Down goes to the page itself or nowhere.
-    /// A page is a poor answer to a nudge: that is refused.
-    func scrollPage(_ page: WebPage, by d: CGSize, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
+    /// A page is no answer to a small or partial scroll: that is refused.
+    /// `d` is in screenshot pixels.
+    func scrollPage(_ page: WebPage, by d: CGSize, partial: Bool = false, marks: [() -> CGPoint?], planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
         let marks = marks + page.marks
         let before = marks.map { $0() }, t = clock.now()
+        func refuse(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
         // With a modifier down the key means something else.
-        guard held.isEmpty, abs(d.width) < abs(d.height), abs(d.height) >= page.height * 0.15, page.focused(),
-              page.key(d.height > 0 ? "pagedown" : "pageup") else {
-            return ExecOutcome(ok: false, error: Self.pageScrollRefused, via: "none", planned: planned, cursor: cursor)
-        }
+        guard held.isEmpty, abs(d.width) < abs(d.height) else { return refuse(Self.pageScrollRefused) }
+        if partial || abs(d.height) < Self.leastPageScroll { return refuse(Self.partialScrollRefused) }
+        guard page.focused(), page.key(d.height > 0 ? "pagedown" : "pageup") else { return refuse(Self.pageScrollRefused) }
         var observed = ["scrolled": "page"]  // not the amount in the line
         if !scrolled(marks, from: before, by: d) { observed["unverified"] = "true" }
         return ExecOutcome(ok: true, via: "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
@@ -672,9 +671,14 @@ public final class Executor {
         guard let web = node, web.role == "AXWebArea", let whole = web.frame else { return nil }
         let window = app.allWindows.lazy.compactMap(\.frame).first { $0.contains(p) }
         let view = window.map { $0.intersection(whole) } ?? whole
-        let content = Self.contentInView(view, same: { CFEqual($0.element, $1.element) }) { q in app.element(at: q).map { ($0, $0.frame) } }
-        return WebPage(height: view.height,
-                       focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
+        // Chrome can answer the first look at a page it just scrolled with the
+        // whole page, and the next with what is there. Both are before the key.
+        func look() -> [AXNode] {
+            Self.contentInView(view, same: { CFEqual($0.element, $1.element) }) { q in app.element(at: q).map { ($0, $0.frame) } }
+        }
+        var content = look()
+        if content.isEmpty { content = look() }
+        return WebPage(focused: { app.focused.map { CFEqual($0.element, web.element) } ?? false },
                        key: { self.postKey($0, to: web.pid) },
                        marks: content.map { n in { n.frame?.origin } })
     }
@@ -685,7 +689,7 @@ public final class Executor {
     static func contentInView<Node>(_ view: CGRect, same: (Node, Node) -> Bool, hit: (CGPoint) -> (Node, CGRect?)?) -> [Node] {
         var found: [Node] = []
         for y in [0.5, 0.35, 0.65, 0.2, 0.8] {
-            for x in [0.5, 0.35, 0.65, 0.2, 0.8] where found.count < 6 {
+            for x in [0.5, 0.65, 0.35, 0.58, 0.72, 0.2, 0.8] where found.count < 6 {
                 let q = CGPoint(x: view.minX + view.width * x, y: view.minY + view.height * y)
                 guard let (node, frame) = hit(q), let frame, frame.contains(q), frame.height < view.height / 2,
                       !found.contains(where: { same($0, node) }) else { continue }

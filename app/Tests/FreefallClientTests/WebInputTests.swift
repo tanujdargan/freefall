@@ -53,13 +53,13 @@ import Testing
 
     @Test func aPageScrollIsOneKeyToThePageItselfOrNothing() {
         let cases: [(CGFloat, Bool, [String])] = [(800, true, ["pagedown"]), (-800, true, ["pageup"]), (490, true, ["pagedown"]),
-                                                  (800, false, []), (40, true, [])]
+                                                  (800, false, [])]
         for (dy, focused, expected) in cases {
             for lands in [true, false] {
                 let (ex, poster) = executor()
                 ex.scrollSettleTimeout = 0
                 var did: [String] = [], y: CGFloat = 0
-                let page = Executor.WebPage(height: 1000, focused: { focused },
+                let page = Executor.WebPage(focused: { focused },
                                             key: { did.append($0); if lands { y -= dy }; return true },
                                             marks: [{ CGPoint(x: 0, y: y) }])
                 let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), marks: [])
@@ -71,7 +71,13 @@ import Testing
         }
         let (ex, _) = executor()
         ex.scrollSettleTimeout = 0
-        let page = Executor.WebPage(height: 1000, focused: { true }, key: { _ in true })
+        var keys = 0
+        let page = Executor.WebPage(focused: { true }, key: { _ in keys += 1; return true })
+        // "A little", "a little more" and "half a page" never become a whole page.
+        for (dy, partial) in [(120, false), (180, false), (-353, true)] {
+            let out = ex.scrollPage(page, by: CGSize(width: 0, height: dy), partial: partial, marks: [])
+            #expect(out.error == "background_scroll_partial" && keys == 0)
+        }
         #expect(ex.scrollPage(page, by: CGSize(width: 800, height: 0), marks: []).error == "background_scroll")
         #expect(ex.scrollPage(page, by: CGSize(width: 0, height: 800), marks: [{ nil }]).observed["unverified"] == "true")
     }
