@@ -63,6 +63,8 @@ def run_task(monkeypatch, turns, checker, text="switch to the second tab", mode=
                     for cmd in data.get("cmds", ()) if event["type"] == "computer.commands" else ():
                         lines.append(cmd["line"])
                         await ack(ws, cmd)
+                    if event["type"] == "confirm.request":
+                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
                     if event["type"] == "task.updated" and data.get("state") in ("done", "stopped", "asked"):
                         return data
 
@@ -107,6 +109,13 @@ def test_no_evidence_is_not_success_and_nothing_is_tried_again(monkeypatch, verd
     assert [e["code"] for e in told(events, "error")] == ["unverified"]
 
 
+def test_a_step_that_may_have_sent_something_is_never_followed_by_another_try(monkeypatch):
+    turns = [['type "On my way\\n"', 'done "Sent"'], ["click 10 10", 'done "Sent"']]
+    lines, events, prompts, end = run_task(monkeypatch, turns, Checker("not_shown"), text="tell Sam I am on my way")
+    assert end["state"] == "stopped" and len(prompts) == 1 and "click 10 10" not in lines
+    assert [e["code"] for e in told(events, "error")] == ["unverified"]
+
+
 def test_a_question_reaches_the_user_even_when_the_check_fails(monkeypatch):
     _, events, _, end = run_task(monkeypatch, [['say "Which tab?"']], Checker(ProviderError("down")))
     assert end["state"] != "stopped" and [e["text"] for e in told(events, "say")] == ["Which tab?"]
@@ -131,10 +140,10 @@ def test_an_open_nobody_could_judge_is_refused_and_one_that_is_needed_runs(monke
     assert [line for line in lines if line.startswith("open")] == ['open "Mail"']
 
 
-def test_an_app_the_user_named_opens_without_a_question(monkeypatch):
+def test_a_site_the_user_named_opens_without_a_question(monkeypatch):
     checker = Checker("shown")
-    lines, *_ = run_task(monkeypatch, [['open "Notes"', 'done "Opened"']], checker, text="Open Notes and write milk")
-    assert 'open "Notes"' in lines and len(checker.asked) == 1  # only the ending was checked
+    lines, *_ = run_task(monkeypatch, [['open "https://example.com"', 'done "Opened"']], checker, text="visit example.com")
+    assert 'open "https://example.com"' in lines and len(checker.asked) == 1  # only the ending was checked
 
 
 def test_a_checker_that_sees_the_screen_keeps_judging_itself(monkeypatch):
@@ -146,14 +155,17 @@ def test_a_checker_that_sees_the_screen_keeps_judging_itself(monkeypatch):
 @pytest.mark.parametrize(
     "task, target, named",
     [
-        ("Open Notes and add milk", "Notes", True),
-        ("please switch to the Notes app", "Notes", True),
-        ("go to example.com and search", "https://www.example.com/", True),
+        ("Open Notes.", "Notes", True),
+        ("Please open up the Notes app", "Notes", True),
+        ("go to example.com", "https://www.example.com/", True),
+        ("open example.com/help", "https://example.com/help", True),
+        ("open example.com", "https://example.com/pay", False),
+        ("Open Notes and add milk", "Notes", False),
+        ("Stay in this window. Do not open Safari.", "Safari", False),
+        ("Do not open Safari", "Safari", False),
+        ("what does example.com on this page mean", "https://example.com", False),
         ("click Contacts on this page", "Contacts", False),
-        ("switch to the honey bee tab", "Safari", False),
-        ("open notes from last week on this page", "Notes", False),
-        ("read example.com.evil.test", "https://example.com", False),
-        ("write to a@example.com", "mailto:a@example.com?subject=hi", True),
+        ("write to a@example.com", "mailto:a@example.com", False),
     ],
 )
 def test_what_counts_as_asking_to_open(task, target, named):

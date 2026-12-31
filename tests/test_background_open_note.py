@@ -18,6 +18,7 @@ import pytest
 from PIL import Image
 
 from brain_host import as_brain_host
+from freefall.brain.effect import EffectChecker, Verdict
 from freefall.config import Config
 from freefall.server import Hub
 from freefall.server.session import HEADER
@@ -57,6 +58,11 @@ async def run(mode, observed, monkeypatch):
     planner = Planner(['open "Safari"\n', 'done "Safari is open"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: planner)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # never used: the stub plans
+
+    async def needed(*_, **__):
+        return Verdict("needed")
+
+    monkeypatch.setattr(EffectChecker, "needs_open", needed)  # the stub plans, it does not judge
     hub = Hub(
         Config(provider="openai:gpt-6-luna", decider="local", stt="fake:search", app_response_timeout_s=0.3),
         owner_token=APP_OWNER_TOKEN,

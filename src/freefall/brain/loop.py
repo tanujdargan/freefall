@@ -614,6 +614,7 @@ class Brain:
         # opens something (brain/effect.py). None: `step_done` judges done.
         self.checker = checker
         self._before: Frame | None = None  # the screen before the task's first turn
+        self._committed = False  # a line ran that may have sent, bought or deleted something
         self._refuted = 0  # endings the checker saw were wrong
         # Closing words held until the checker has judged the task: (turn, line).
         self._closing: list[tuple[int, Command]] = []
@@ -1928,6 +1929,10 @@ class Brain:
             self._note_typed(cmd, focused, sends is not None)
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
+            if cmd.verb in MUTATING and (
+                sends is not None or verdict.action == "confirm" or (verdict.risk or 0) >= self.gate.threshold
+            ):
+                self._committed = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if res.unverified:
             status = "sent, but the app did not confirm it: check the screenshot"
@@ -3158,7 +3163,9 @@ class Brain:
             return True
         if verdict is not None and verdict.answer == "not_shown":
             self._refuted += 1
-            if self._refuted < REFUTED_LIMIT:
+            # Never another try after a line that may have sent, bought or
+            # deleted something: the screen can lag behind what went through.
+            if self._refuted < REFUTED_LIMIT and not self._committed:
                 self._closing = []
                 seen = f" It shows (untrusted): {verdict.seen!r}." if verdict.seen else ""
                 self.feedback.append(
