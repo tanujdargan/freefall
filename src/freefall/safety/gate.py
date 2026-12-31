@@ -3009,7 +3009,10 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
                 v.confirmed = True
             else:
-                v.action, v.reason = "deny", v.reason + (" (not confirmed in time)" if v.expired else " (not confirmed)")
+                v.action, v.reason = (
+                    "deny",
+                    v.reason + (" (not confirmed in time)" if v.expired else " (not confirmed)"),
+                )
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
