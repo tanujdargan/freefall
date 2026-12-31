@@ -537,6 +537,10 @@ public final class Executor {
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
             }
+            // Chrome's hit test on a tab answers with plain groups that take no press.
+            if let p = cursor, let hit = tabControl(at: p, in: app) {
+                if let out = axClick(hit, planned: planned, cursor: p) { return out }
+            }
         case .type(let text):
             if let out = axType(text, app: app, planned: planned) { return out }
             // On a button or checkbox the letters are lost and a space presses it.
@@ -572,6 +576,8 @@ public final class Executor {
             return fail("\(error)")
         }
         var observed: [String: String] = ["pid": String(pid)]
+        // Nothing says whether the app took a posted button; Chrome's own window does not.
+        if planned.contains(where: { $0.kind == .mouseDown }) { observed["unverified"] = "true" }
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
@@ -658,10 +664,51 @@ public final class Executor {
     /// action, and does nothing: that is a refusal, not a click.
     static func takesPress(_ actions: [String]) -> Bool { actions.contains(kAXPressAction) }
 
+    func control(_ n: AXNode) -> PageControl {
+        PageControl(role: n.role, value: { n.value }, focus: { self.focusNode(n) }, press: { Self.takesPress(n.actions) && n.perform(kAXPressAction) },
+                    key: { self.postKey($0, to: n.pid) }, summary: { n.summary })
+    }
+
     func pressInPage(_ n: AXNode, planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome? {
-        return pressInPage(PageControl(role: n.role, value: { n.value }, focus: { self.focusNode(n) }, press: { Self.takesPress(n.actions) && n.perform(kAXPressAction) },
-                                       key: { self.postKey($0, to: n.pid) }, summary: { n.summary }),
-                           planned: planned, cursor: cursor)
+        pressInPage(control(n), planned: planned, cursor: cursor)
+    }
+
+    /// How long a pressed tab may take to become the selected one.
+    var tabSettleTimeout: TimeInterval = 1.0
+
+    /// Press a tab of a window. It counts once the tab says it is the selected
+    /// one, never because the press was accepted. Not followed by a click.
+    func pressTab(_ c: PageControl, planned: [OSEvent] = [], cursor: CGPoint? = nil) -> ExecOutcome {
+        let t = clock.now()
+        func out(verified: Bool = true) -> ExecOutcome {
+            ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: c.summary().merging(verified ? [:] : ["unverified": "true"]) { _, new in new },
+                        planned: planned, cursor: cursor)
+        }
+        func took() -> Bool { c.value() == "1" }
+        if took() { return out() }
+        if c.press() {
+            if waitUntil(tabSettleTimeout, took) { return out() }
+            if (c.value() ?? "").isEmpty { return out(verified: false) }  // it does not say which tab is selected
+        }
+        return ExecOutcome(ok: false, error: Self.webClickRefused, via: "none", planned: planned, cursor: cursor)
+    }
+
+    /// The tab of the app's window under `p`, or the button inside that tab
+    /// (Close) under it, found by its frame.
+    func tabControl(at p: CGPoint, in app: AXNode) -> AXNode? {
+        guard let window = app.allWindows.first(where: { $0.frame?.contains(p) ?? false }) else { return nil }
+        func search(_ root: AXNode, _ match: (AXNode) -> Bool) -> AXNode? {
+            var stack = [root], seen = 0
+            while let n = stack.popLast(), seen < 3000 {
+                seen += 1
+                guard n.role != "AXWebArea" else { continue }
+                if match(n), n.frame?.contains(p) ?? false { return n }
+                stack.append(contentsOf: n.children)
+            }
+            return nil
+        }
+        guard let tab = search(window, { $0.isTab }) else { return nil }
+        return search(tab) { $0.role == "AXButton" && Self.takesPress($0.actions) } ?? tab
     }
 
     /// How long a pressed checkbox may take to show its new state.
@@ -688,6 +735,7 @@ public final class Executor {
                 return pressInPage(n, planned: planned, cursor: cursor)
                     ?? ExecOutcome(ok: false, error: Self.webClickRefused, via: "none", planned: planned, cursor: cursor)
             }
+            if n.isTab, Self.takesPress(n.actions) { return pressTab(control(n), planned: planned, cursor: cursor) }
             if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
                 guard n.perform(kAXPressAction) else { return nil }
@@ -1012,6 +1060,8 @@ public final class Executor {
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
+    /// Without a target app: the browser in front, if that is what is in front.
+    public var frontBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
     /// With a target app, `open` may only bring that app forward.
@@ -1040,6 +1090,8 @@ public final class Executor {
                         return fail("off_target_app")
                     }
                     browser = app
+                } else if url.scheme?.lowercased() != "mailto" {
+                    browser = frontBrowser()  // the user is looking at it: no other browser is started
                 }
                 target = .link(url: url, browser: browser)
             } else {
@@ -1222,6 +1274,8 @@ public final class Executor {
                 var out = pressInPage(node) ?? fail(Self.webClickRefused)
                 if out.ok { out.cursor = center }
                 return out
+            } else if node.isTab, Self.takesPress(node.actions) {
+                return pressTab(control(node), cursor: center)
             } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }

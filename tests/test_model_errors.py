@@ -190,8 +190,6 @@ def test_a_failure_outside_the_model_is_not_blamed_on_it(monkeypatch):
 
 def test_without_verification_only_for_a_done_claim():
     for status in ("error", "max_turns", "timeout", "stuck", "stopped"):
-        assert "verification" not in failure_message(RunResult(status, error="x", turns=2))
+        assert "confirm" not in failure_message(RunResult(status, error="x", turns=2))
     claim = RunResult("unverified", summary="sent", error="model said done but step_done returned no verdict")
-    assert (
-        failure_message(claim) == "Task ended without verification: model said done but step_done returned no verdict"
-    )
+    assert failure_message(claim) == "Could not confirm that it worked. Check the screen."
