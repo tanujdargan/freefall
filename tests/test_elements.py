@@ -438,8 +438,8 @@ def test_a_word_in_the_task_does_not_make_field_steps_ask(monkeypatch):
 
 def test_opening_an_app_and_writing_a_risky_word_in_a_document_do_not_ask(monkeypatch):
     script = 'open "TextEdit"\npress cmd+n\ntype #1 "Buy oat milk"\n'
-    assert _asked(monkeypatch, script, [FIELD], task="write a note: buy oat milk")[0] == []
-    assert len(_asked(monkeypatch, 'open "https://shop.test/buy"\n', [FIELD])[0]) == 1
+    assert _asked(monkeypatch, script, [FIELD], task="open TextEdit and write a note: buy oat milk")[0] == []
+    assert len(_asked(monkeypatch, 'open "https://shop.test/buy"\n', [FIELD], task="go to shop.test")[0]) == 1
 
 
 def test_a_covered_element_is_reached_by_number_and_never_by_position():

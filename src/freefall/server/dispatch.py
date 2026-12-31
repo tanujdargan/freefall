@@ -457,7 +457,7 @@ RECOVERY_HINTS = {
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "background_click": "the page takes no click there in Background mode, so nothing was clicked. Use the page's "
-    "elements listed this turn (press #N). Press Return or Space only when you can see that what you need has "
+    "elements listed this turn (press #N); a browser tab also has its number shortcut. Press Return or Space only when you can see that what you need has "
     "focus, never to find out what has it. If neither works, say so with say.",
     "focus_unverified": "that field did not take keyboard focus, so nothing was typed. Use type #N on its element, or "
     "try once more on the new screenshot.",

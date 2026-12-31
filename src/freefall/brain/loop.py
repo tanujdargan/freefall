@@ -75,6 +75,7 @@ from ..typed_text import remember as remember_typed
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
+from .effect import EffectChecker, Verdict as EffectVerdict, already_in_front, asked_to_open
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
@@ -141,6 +142,8 @@ BACKGROUND_OPENED = (
 # submits the field's form or does nothing; it presses no button).
 # "field", "combobox" and "password" (a password field, listed by role and
 # frame only): the roles the Rust clients (Windows, Linux) report.
+REFUTED_LIMIT = 3  # endings the screen contradicts before the task stops as unverified
+MAX_OPEN_CHECKS = 4  # different apps or links one task may ask about; more are refused
 TEXT_ROLES = {
     "AXTextField",
     "AXTextArea",
@@ -604,8 +607,17 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        checker: EffectChecker | None = None,
     ):
         self.provider = provider
+        # Looks at the screen before a task ends as done and before a line
+        # opens something (brain/effect.py). None: `step_done` judges done.
+        self.checker = checker
+        self._before: Frame | None = None  # the screen before the task's first turn
+        self._refuted = 0  # endings the checker saw were wrong
+        # Closing words held until the checker has judged the task: (turn, line).
+        self._closing: list[tuple[int, Command]] = []
+        self._opens: dict[str, asyncio.Task] = {}  # what `open` lines named -> may it open?
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -1807,6 +1819,9 @@ class Brain:
         if refocus_error:
             self._restore_gate(held, typed_state)
             res = ExecResult(cmd, error=refocus_error)
+        elif self._holds_words(cmd):
+            self._closing.append((self._turn_no, cmd))
+            res = ExecResult(cmd, posted_t=self.clock.now())
         else:
             res = await self.executor.execute(_flagged(cmd, verdict), frame)
         if res.error == STOPPED_BEFORE_SEND:
@@ -2288,6 +2303,8 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                if await self._stray_open(cmd, timing, assessment):
+                    continue
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
@@ -2357,6 +2374,8 @@ class Brain:
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
+                if p.verb == "open" and self.checker is not None:
+                    self._judge_open(p, frame)  # alongside the gate, so the line waits once
                 queue.put_nowait((p, t, assessment, plan))
                 if p.verb == "done":
                     done_queued = True
@@ -3058,6 +3077,158 @@ class Brain:
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
         return p
 
+    # ------------------------------------------------------- the second look
+    def _holds_words(self, cmd: Command) -> bool:
+        """Words that may claim a result wait for the checker. An answer
+        written before anything ran only tells the user something: it goes out."""
+        if self.checker is None or self.cfg.guide:
+            return False
+        return cmd.verb == "say" or (cmd.verb in ("answer", "el_answer") and self._ran_action)
+
+    def _closing_words(self) -> list[Command]:
+        """What the user is told when the task ends: every held answer, and
+        the says of the last turn that said something."""
+        last = max((turn for turn, cmd in self._closing if cmd.verb == "say"), default=0)
+        return [cmd for turn, cmd in self._closing if cmd.verb != "say" or turn == last]
+
+    async def _tell_closing_words(self) -> None:
+        words, self._closing = self._closing_words(), []
+        frame = self.ring.newest()
+        for cmd in words:
+            if frame is None or self._stopping():
+                return
+            await self._start_retry(cmd, frame)
+            res = await self.executor.execute(cmd, frame)
+            if res.error and cmd.verb != "say" and not self._stopping():
+                # The card could not be shown (its element is gone): the words still matter.
+                spoken = replace(cmd, verb="say", args={"text": cmd.args["text"]})
+                await self._start_retry(spoken, frame)
+                await self.executor.execute(spoken, frame)
+
+    async def _checked(self, kind: str, question) -> EffectVerdict | None:
+        """The checker's verdict, or None when it could not be had."""
+        t0 = time.perf_counter()
+        try:
+            verdict = await question
+        except Exception as exc:
+            self.print(f"{kind} check failed: {error_text(exc, limit=120)}")
+            self._log("effect_check", check=kind, error=error_text(exc, limit=300))
+            return None
+        self._log("effect_check", check=kind, verdict=verdict.answer, ms=round((time.perf_counter() - t0) * 1000, 1))
+        return verdict
+
+    async def _check_effect(self, summary: str) -> EffectVerdict | None:
+        if self._frames_held_now() and await self._wait_frames() is not None:
+            return None
+        frame = self.ring.newest()
+        if frame is None:
+            return None
+        claim = "\n".join(dict.fromkeys(filter(None, [summary, *(c.args["text"] for c in self._closing_words())])))
+        return await self._checked(
+            "effect",
+            self.checker.effect(
+                task=self.task,
+                claim=claim[:2000],
+                lines=self.confirmed[-12:],
+                state=await self._app_state(frame),
+                before=self._before,
+                now=frame,
+            ),
+        )
+
+    async def _end_checked(self, result: RunResult, summary: str, asked: bool) -> bool:
+        """The task wants to end with `summary`. True when it does, with the
+        result filled in; False to plan another turn."""
+        verdict = None
+        # Only an answer to a question, or only words, with nothing done: a
+        # check that fails must not swallow them, and an answer needs none.
+        if self._answered and not self._ran_action:
+            verdict = EffectVerdict("shown")
+        else:
+            verdict = await self._check_effect(summary)
+            if self._stopping():
+                self._closing = []
+                return False
+            if verdict is None and asked and not self._ran_action:
+                verdict = EffectVerdict("no_claim")
+        if verdict is not None and verdict.answer in ("shown", "no_claim"):
+            await self._tell_closing_words()
+            result.status = "asked" if asked or verdict.answer == "no_claim" else "done"
+            result.summary = summary
+            return True
+        if verdict is not None and verdict.answer == "not_shown":
+            self._refuted += 1
+            if self._refuted < REFUTED_LIMIT:
+                self._closing = []
+                seen = f" It shows (untrusted): {verdict.seen!r}." if verdict.seen else ""
+                self.feedback.append(
+                    f"You ended the task, but the screen does not show its result.{seen} Continue from the new "
+                    "screenshot, another way if the last one had no effect. If you cannot do it, say so with say."
+                )
+                return False
+        # Refuted too often, unclear, or no verdict. The action may have
+        # worked, so it is not tried again; nor is it called done.
+        self._closing = []
+        result.status, result.summary = "unverified", summary
+        result.error = {
+            "not_shown": "the screen did not show the result",
+            "unclear": "the screen could not show the result",
+        }.get(verdict.answer if verdict else "", "the result could not be checked")
+        return True
+
+    def _judge_open(self, cmd: Command, frame: Frame) -> asyncio.Task:
+        """Does the task need this app, folder or link? One question per
+        target and run, asked while the line waits for the gate."""
+        target = cmd.args["text"].strip()
+        key = target.lower()
+        if key not in self._opens or self._opens[key].cancelled():  # a turn that ended while it was asked
+            self._opens[key] = asyncio.create_task(self._may_open(target, frame, len(self._opens)))
+        return self._opens[key]
+
+    async def _may_open(self, target: str, frame: Frame, asked_before: int) -> bool:
+        front = self.frontmost_app()
+        if already_in_front(target, front) or asked_to_open(self.task, target):
+            return True
+        if asked_before >= MAX_OPEN_CHECKS:
+            return False
+        verdict = await self._checked(
+            "open",
+            self.checker.needs_open(
+                task=self.task,
+                target=target,
+                front=front or "",
+                earlier="\n".join(self.private_hints)[-2000:],
+                now=frame,
+            ),
+        )
+        return verdict is not None and verdict.answer == "needed"
+
+    async def _stray_open(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
+        """True when this `open` line was refused: the task does not need it,
+        or nobody could tell. The rest of its turn is skipped."""
+        if cmd.verb != "open" or self.checker is None or self._stopping() or self.refuses(cmd):
+            return False
+        frame = self.ring.newest()
+        if frame is None or await self._judge_open(cmd, frame):
+            return False
+        self._turn_verbs.add(cmd.verb)
+        self._not_run(cmd)
+        if assessment is not None:
+            assessment.cancel()
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        self._refused_turn = True
+        self.confirmed.append(f"{cmd.as_written} (refused: the task does not need it)")
+        self.feedback.append(
+            f"{cmd.as_written} was refused: the user did not ask for it, and the task looks possible in what is "
+            "already open. Use the app and page on the screen: scroll, a listed element, or a shortcut inside that "
+            "app. If it really cannot be done there, ask the user with say. The rest of that turn was skipped."
+        )
+        self.print(f"  REFUSED {cmd.raw}: the task does not need it")
+        self._log("open_refused", turn=self._turn_no)
+        self._finish_timing(timing)
+        return True
+
     def _interrupted_reasons(self) -> list[str]:
         """Why the pending interrupt was raised. A flag set without a reason
         (the flag's only meaning before reasons existed) is a takeover."""
@@ -3148,6 +3319,7 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
+        self._before = self.ring.newest() or first
         result = RunResult("max_turns")
         turn = 0
         self._retry_zoom = None
@@ -3180,6 +3352,7 @@ class Brain:
                 and not self._dead_end  # a click the page never took finished nothing
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
+                and self.checker is None  # it looks once, when the planner says the task is over
                 and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
@@ -3298,6 +3471,10 @@ class Brain:
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
                 # answers with a new request.
+                if self.checker is not None and not self.cfg.guide:
+                    if await self._end_checked(result, self.said[-1], asked=True):
+                        break
+                    continue
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
@@ -3366,6 +3543,12 @@ class Brain:
                 if self._dead_end:
                     self._end_needs_cursor(result)
                     break
+                if self.checker is not None:
+                    # Count this attempt before a retry, as below.
+                    if await self._end_checked(result, summary, asked=False) or self._after_repeat(changes0, result):
+                        break
+                    self._done_summary = None
+                    continue
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
@@ -3415,7 +3598,7 @@ class Brain:
             self._interrupt_reasons.clear()
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
-        for w in self._watchers:
+        for w in [*self._watchers, *self._opens.values()]:
             w.cancel()
         await asyncio.gather(*self._watchers, return_exceptions=True)
         self._watchers = []
