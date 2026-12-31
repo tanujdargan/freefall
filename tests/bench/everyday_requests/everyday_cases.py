@@ -39,6 +39,7 @@ class Case:
     front: str
     check: Callable[[FakeMac, Outcome], str | None]  # None: correct; else why not
     model: tuple[str, ...] = ()
+    verdicts: tuple[str, ...] = ()  # independent replies to the screen checks, in order
     running: tuple[str, ...] = ()
     page_scrolls: bool = True
     setup: dict = field(default_factory=dict)
@@ -136,6 +137,7 @@ CASES: tuple[Case, ...] = (
         "Finder",
         calculator_sum,
         model=('open "Calculator"\n', 'type "2+2="\n', 'done "Calculator shows 4"\n'),
+        verdicts=("needed", "shown"),
     ),
     Case(
         "open-safari-and-mail",
@@ -144,6 +146,7 @@ CASES: tuple[Case, ...] = (
         "Finder",
         safari_and_mail,
         model=('open "Safari"\nopen "Mail"\n', 'done "Safari and Mail are open"\n'),
+        verdicts=("needed", "needed", "shown"),
     ),
     Case(
         "switch-to-safari",
@@ -153,6 +156,7 @@ CASES: tuple[Case, ...] = (
         switch_to_safari,
         running=("Safari",),
         model=('open "Safari"\n', 'done "Safari is open"\n'),
+        verdicts=("needed", "shown"),
     ),
     Case(
         "reload-in-text-editor",
@@ -162,6 +166,7 @@ CASES: tuple[Case, ...] = (
         reload_declined,
         running=("TextEdit",),
         model=('say "TextEdit has nothing to reload."\ndone "nothing to reload in TextEdit"\n',),
+        verdicts=("no_claim",),
     ),
     Case("next-tab", "next tab", "ours", "Safari", next_tab, running=("Safari",)),
     Case("zoom-in", "zoom in", "ours", "Safari", zoom_in, running=("Safari",)),
