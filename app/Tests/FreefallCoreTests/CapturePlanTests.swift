@@ -70,6 +70,29 @@ import Testing
         #expect(CaptureSource.capturable(pid: target, windows: ok))
     }
 
+    @Test func aLateStartCannotReactivateAnInterruptedOrStoppedStream() {
+        let selected = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        var binding = CaptureBinding.starting
+        #expect(binding.activeProcess == nil)
+        binding.started(selected)
+        #expect(binding.activeProcess == selected)
+        binding.interrupt()
+        binding.started(selected)
+        #expect(binding == .interrupted && binding.activeProcess == nil)
+        binding = .stopped
+        binding.interrupt()
+        binding.started(selected)
+        #expect(binding == .stopped && binding.activeProcess == nil)
+    }
+
+    @Test func launcherSelectionPreservesTheExactProcessStartTime() {
+        let selection = ProcessIdentity(target: "42", startMicroseconds: "1234000056")
+        #expect(selection == ProcessIdentity(pid: 42, startSec: 1234, startUsec: 56))
+        #expect(ProcessIdentity(target: "Browser", startMicroseconds: "1234000056") == nil)
+        #expect(ProcessIdentity(target: "42", startMicroseconds: "") == nil)
+        #expect(ProcessIdentity(target: "42", startMicroseconds: "-1") == nil)
+    }
+
     @Test func captureStopsWhenTheBoundProcessExitsOrItsPidIsReused() {
         let bound = ProcessIdentity(pid: 4242, startSec: 1_700_000_000, startUsec: 5)
         #expect(ProcessIdentity.stillBound(bound, current: bound))
@@ -143,6 +166,7 @@ import Testing
         #expect(off(50, 50, stack))  // only the app behind is there
         #expect(off(250, 200, stack, kind: .scroll))
         #expect(off(250, 200, stack, kind: .mouseUp))
+        #expect(off(250, 200, stack, kind: .mouseDrag))
         // Order matters: the same windows with the target in front pass.
         #expect(!off(250, 200, [target, otherOnTop, otherBehind]))
         // A press without a point is checked at the pointer.

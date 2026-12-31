@@ -5,6 +5,29 @@ import ApplicationServices
 /// or false instead of throwing, so the executor can fall back to events.
 public struct AXNode: CustomStringConvertible {
     public let element: AXUIElement
+    private var owner: pid_t?
+    private var canWrite: (() -> Bool)?
+
+    /// An app's accessibility tree can include nodes from another process.
+    /// Carry the scope through focus, hit tests, ancestors and descendants.
+    func scoped(to pid: pid_t?, canWrite: (() -> Bool)? = nil) -> AXNode {
+        var copy = self
+        copy.owner = pid
+        copy.canWrite = canWrite
+        return copy
+    }
+
+    private func related(_ raw: AXUIElement) -> AXNode? {
+        let child = AXNode(raw)
+        guard let owner else { return child }
+        guard child.pid == owner else { return nil }
+        return child.scoped(to: owner, canWrite: canWrite)
+    }
+
+    private var writable: Bool {
+        guard let owner else { return true }
+        return pid == owner && canWrite?() == true
+    }
 
     public init(_ element: AXUIElement) { self.element = element }
 
@@ -39,27 +62,27 @@ public struct AXNode: CustomStringConvertible {
 
     public var children: [AXNode] {
         guard let arr = attr(kAXChildrenAttribute) as? [AXUIElement] else { return [] }
-        return arr.map(AXNode.init)
+        return arr.compactMap(related)
     }
 
     public var parent: AXNode? {
         guard let v = attr(kAXParentAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return related(v as! AXUIElement)
     }
 
     public var focused: AXNode? {
         guard let v = attr(kAXFocusedUIElementAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return related(v as! AXUIElement)
     }
 
     public var windows: [AXNode] {
         guard let arr = attr(kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-        return arr.map(AXNode.init)
+        return arr.compactMap(related)
     }
 
     func node(_ name: String) -> AXNode? {
         guard let v = attr(name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return related(v as! AXUIElement)
     }
 
     /// Every window we can reach. `AXWindows` can come back empty (for example
@@ -98,12 +121,12 @@ public struct AXNode: CustomStringConvertible {
 
     @discardableResult
     public func perform(_ action: String) -> Bool {
-        AXUIElementPerformAction(element, action as CFString) == .success
+        writable && AXUIElementPerformAction(element, action as CFString) == .success
     }
 
     @discardableResult
     public func set(_ name: String, _ value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(element, name as CFString, value) == .success
+        writable && AXUIElementSetAttributeValue(element, name as CFString, value) == .success
     }
 
     /// Hit test. On an application element the app itself answers, so this
@@ -113,7 +136,7 @@ public struct AXNode: CustomStringConvertible {
         guard AXUIElementCopyElementAtPosition(element, Float(point.x), Float(point.y), &out) == .success, let e = out else {
             return nil
         }
-        return AXNode(e)
+        return related(e)
     }
 
     /// Hit test with a fallback: when the app does not answer the hit test

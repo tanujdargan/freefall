@@ -64,6 +64,20 @@ import Testing
         #expect(opens.calls.first?.0 == .link(url: url, browser: front))
     }
 
+    @Test func aProcessScopedLinkMustNotOpenInAnotherCopyOfTheBrowser() {
+        let opens = Opens()
+        let e = executor(.background, target: "42", opens: opens)
+        e.targetBrowser = { URL(fileURLWithPath: "/Applications/Browser.app") }
+        #expect(e.execute(.open(target: "https://example.com"), mapping: nil).error == "off_target_app")
+        #expect(opens.calls.isEmpty)
+    }
+
+    @Test func aProcessScopedPictureCannotReplaceTheSystemClipboard() {
+        let e = Executor(mode: .background, targetApp: "42", poster: RecordingPoster())
+        e.writeClipboard = { _ in Issue.record("unexpected clipboard write"); return false }
+        #expect(e.copyPicture(Data([0x89, 0x50, 0x4E, 0x47])).error == "off_target_app")
+    }
+
     @Test func privateLinksRequireTheBoundBrowser() throws {
         let opens = Opens()
         let e = executor(.drive, target: "Test Browser", opens: opens)

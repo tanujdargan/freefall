@@ -30,6 +30,15 @@ enum Connect {
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
+        if args.options["target-start-us"] != nil || args.flags.contains("target-start-us") {
+            guard capture == .app, cfg.captureEnabled, let app = args.app,
+                  let start = args.options["target-start-us"],
+                  let selected = ProcessIdentity(target: app, startMicroseconds: start),
+                  cfg.capture.select(selected) else {
+                fail("The selected app is no longer available for private sharing.")
+            }
+            cfg.targetApp = cfg.capture.targetApp
+        }
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
         cfg.flyToTargets = args.flags.contains("overlay")
         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }

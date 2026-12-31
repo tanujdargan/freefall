@@ -33,6 +33,7 @@ import Testing
         options.cropToTarget = false
         let c = ScreenCapturer(options: options, clock: SessionClock()) { box.frames.append($0) }
         c.bound = try #require(ProcessIdentity.of(getpid()))
+        c.captureStarted()
         c.display = Self.first
         c.fullDisplay = Self.first
         c.secureFields = { _ in .mask([]) }

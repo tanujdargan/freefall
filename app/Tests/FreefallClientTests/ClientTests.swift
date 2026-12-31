@@ -104,10 +104,38 @@ import Testing
         let e = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
         e.frontmostPID = front
         e.frontmostWait = 0
+        e.asksForSystem = { _ in false }
+        e.systemAlerts = { [] }
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = alive
         e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         return (e, poster)
+    }
+
+    @Test func aProcessSelectionRefusesClipboardShortcutsAndHideOthers() {
+        let (e, poster) = privateDrive(front: { 42 })
+        e.targetApp = "42"
+        #expect(e.execute(.press(keys: ["cmd", "option", "h"]), mapping: nil).error == "off_target_app")
+        #expect(e.execute(.press(keys: ["rightcmd", "shift", "v"]), mapping: nil).error == "off_target_app")
+        #expect(poster.log.isEmpty)
+        #expect(e.execute(.hold(key: "cmd"), mapping: nil).ok)
+        #expect(e.execute(.hold(key: "c"), mapping: nil).error == "off_target_app")
+        #expect(poster.log.map { $0.0.kind } == [.keyDown, .keyUp])
+    }
+
+    @Test func backgroundStopsPostingWhenTheCapturedProcessIsReplaced() {
+        let poster = RecordingPoster()
+        let e = Executor(mode: .background, targetApp: "42", poster: poster)
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        e.boundTarget = { target }
+        e.asksForSystem = { _ in false }
+        e.targetAlive = { $0 == target && poster.log.isEmpty }
+        let chunks = [OSEvent(.unicode, text: "one"), OSEvent(.unicode, text: "two")]
+        #expect(throws: Executor.RefusedKeys.self) {
+            try e.postAll(chunks, to: .process(target.pid))
+        }
+        #expect(poster.log.map { $0.0 } == [chunks[0]])
+        #expect(poster.log.first?.1 == .process(target.pid))
     }
 
     @Test func privateDriveTypesNothingWhenTheSharedAppIsNotInFront() {
@@ -120,6 +148,71 @@ import Testing
         // A process that took the bound one's place (same pid, restarted) is not the target either.
         let (r, rec) = privateDrive(front: { 42 }, alive: { _ in false })
         #expect(r.execute(.type(text: "x"), mapping: nil).error == Executor.keysOffTarget && rec.log.isEmpty)
+    }
+
+    @Test func captureLossStopsTypingEvenWhenFocusHasNotMoved() {
+        let (e, poster) = privateDrive(front: { 42 })
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        e.boundTarget = { poster.log.isEmpty ? target : nil }
+        let out = e.execute(.type(text: String(repeating: "a", count: 400)), mapping: nil)
+        #expect(!out.ok)
+        #expect(poster.log.filter { $0.0.kind == .unicode }.count == 1)
+    }
+
+    @Test func aNewBindingCannotInheritAHeldKey() {
+        var pid: pid_t = 42
+        let (e, poster) = privateDrive(front: { pid })
+        e.boundTarget = { ProcessIdentity(pid: pid, startSec: 1, startUsec: 0) }
+        #expect(e.execute(.hold(key: "shift"), mapping: nil).ok)
+        pid = 44
+        #expect(!e.execute(.press(keys: ["a"]), mapping: nil).ok)
+        #expect(poster.log.map { $0.0.kind } == [.keyDown, .keyUp])
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) })
+        #expect(e.held.isEmpty)
+    }
+
+    @Test func neverReleasesAKeyToAReusedPid() throws {
+        let (e, poster) = executor(.background)
+        e.asksForSystem = { _ in false }
+        try e.postAll([OSEvent(.keyDown, key: "shift")], to: .process(42))
+        e.targetAlive = { _ in false }
+        e.releaseAll()
+        #expect(e.held.isEmpty)
+        #expect(poster.log.map { $0.0.kind } == [.keyDown])
+    }
+
+    @Test func backgroundBatchDoesNotFollowARelaunchAtTheSamePid() {
+        let (e, poster) = executor(.background)
+        e.asksForSystem = { _ in false }
+        e.boundTarget = { ProcessIdentity(pid: 42, startSec: poster.log.isEmpty ? 1 : 2, startUsec: 0) }
+        let chunks = [OSEvent(.unicode, text: "one"), OSEvent(.unicode, text: "two")]
+        #expect(throws: Executor.RefusedKeys.self) {
+            try e.postAll(chunks, to: .process(42))
+        }
+        #expect(poster.log.map { $0.0 } == [chunks[0]])
+    }
+
+    @Test func aCoverAppearingAfterThePointerMovesBlocksTheClick() {
+        let (e, poster) = privateDrive(front: { 42 })
+        e.pointerLocation = { (10, 10) }
+        e.windowStack = { [StackedWindow(x: 0, y: 0, w: 100, h: 100, isTarget: poster.log.isEmpty)] }
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        let out = e.execute(.click(x: 40, y: 40, button: .left, count: 1), mapping: m)
+        #expect(!out.ok)
+        #expect(poster.log.map { $0.0.kind } == [.mouseMove])
+    }
+
+    @Test func aLostBindingReleasesTheMouseWithoutContinuingTheDrag() {
+        let (e, poster) = privateDrive(front: { 42 })
+        let owner = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        e.boundTarget = { poster.log.contains { $0.0.kind == .mouseDown } ? nil : owner }
+        e.pointerLocation = { (10, 10) }
+        e.windowStack = { [StackedWindow(x: 0, y: 0, w: 100, h: 100, isTarget: true)] }
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        let out = e.execute(.drag(x1: 10, y1: 10, x2: 50, y2: 50), mapping: m)
+        #expect(!out.ok)
+        #expect(poster.log.filter { $0.0.kind != .sleep }.map { $0.0.kind } == [.mouseMove, .mouseDown, .mouseUp])
+        #expect(e.held.isEmpty)
     }
 
     @Test func privateDriveStopsTypingWhenFocusMovesBetweenChunks() {
@@ -501,8 +594,7 @@ import Testing
     /// point: in Private mode, a press off the target's windows posts nothing
     /// and returns an error line the planner can act on.
     @Test func driveRefusesPressesOffTheTargetWindows() {
-        let poster = RecordingPoster()
-        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        let (ex, poster) = privateDrive(front: { 42 })
         ex.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true),
                             StackedWindow(x: 400, y: 100, w: 100, h: 100, isTarget: true)] }
         ex.pointerLocation = { (350, 150) }
@@ -518,9 +610,6 @@ import Testing
         #expect(hit.ok && hit.via == "hid-events")
         #expect(poster.log.map(\.0.kind) == [.mouseMove, .mouseDown, .mouseUp])
         // Typing has no point: no window check, only that the target is in front.
-        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
-        ex.targetAlive = { _ in true }
-        ex.frontmostPID = { 42 }
         #expect(ex.execute(.press(keys: ["a"]), mapping: m).ok)
 
         // Another app's window on top of the target's: the visible part
@@ -599,8 +688,9 @@ import Testing
     /// End to end through the executor: a floating panel from another pid
     /// on layer 3 over the target posts nothing.
     @Test func driveRefusesClicksUnderAnotherAppsFloatingPanel() {
-        let poster = RecordingPoster()
-        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        let (ex, poster) = privateDrive(front: { 500 })
+        ex.boundTarget = { ProcessIdentity(pid: 500, startSec: 1, startUsec: 0) }
+        ex.pointerLocation = { (0, 0) }
         let info = [row(600, layer: 3, 150, 150, 100, 80, name: "Slack"), row(0, layer: 24, 0, 0, 1000, 24, name: "Window Server"),
                     row(500, layer: 0, 100, 100, 400, 300, name: "FixtureApp")]
         ex.windowStack = { Executor.clickStack(info, target: 500, own: 700, ownClickThrough: [], ownTakingClicks: []) }

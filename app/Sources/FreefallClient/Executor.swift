@@ -55,7 +55,7 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `Freefall.eventTag`.
 public final class Executor {
     public var mode: InputMode
-    /// App name or bundle id to aim background input at; nil = the app under the point.
+    /// App name, bundle id or captured pid. With no target, use the app under the point.
     public var targetApp: String?
     public let poster: EventPoster
     public let clock: SessionClock
@@ -86,7 +86,7 @@ public final class Executor {
     /// click now, front to back, marked when the target owns it; nil when the
     /// target is not running. Replaceable in tests.
     public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
-        guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
+        guard let pid = self.sharedPID else { return nil }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
@@ -193,16 +193,17 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
-    /// Private mode: the process instance capture is bound to (the app the
-    /// user shares). The session sets it; nil falls back to the target app
-    /// by name, taken once per command.
-    public var boundTarget: () -> ProcessIdentity? = { nil }
+    /// A private session replaces this lookup with the capture's exact process.
+    /// When that binding is absent, another copy of the app must not take over.
+    public lazy var boundTarget: () -> ProcessIdentity? = { [unowned self] in
+        self.targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
+    }
     /// The process instance is still the one running under its pid.
     public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
 
-    func keyTarget() -> ProcessIdentity? {
-        if let bound = boundTarget() { return bound }
-        return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
+    var sharedPID: pid_t? {
+        guard targetApp != nil, let target = boundTarget(), targetAlive(target) else { return nil }
+        return target.pid
     }
 
     struct TargetLeftFront: Error {}
@@ -238,10 +239,16 @@ public final class Executor {
         })
     }
     /// Why these keys down together are never sent, or nil.
-    static func refusedChord(_ keys: [String], appOnly: Bool) -> String? {
-        let set = chordKeys(keys)
-        if sessionChords.contains(set) { return sessionChordRefused }
-        return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
+    private var processOnly: Bool { targetApp.flatMap { Int32($0) } != nil }
+
+    private func refusedChord(_ keys: [String]) -> String? {
+        let set = Self.chordKeys(keys)
+        if Self.sessionChords.contains(set) { return Self.sessionChordRefused }
+        if processOnly && set.contains("cmd") &&
+            (!set.isDisjoint(with: ["c", "x", "v"]) || set.isSuperset(of: ["option", "h"])) {
+            return "off_target_app"
+        }
+        return keysStayInApp && Self.appOnlyChords.contains(set) ? Self.appOnlyChordRefused : nil
     }
     static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
     /// Keys go only to the shared app: Private Drive and Background.
@@ -249,8 +256,40 @@ public final class Executor {
     /// cmd or control is down, so typed text would run shortcuts.
     var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
     static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
-    /// Private Drive: the shared app's pid once keys went to it.
-    private(set) var keyPID: pid_t?
+    /// A command, including a fallback or a held key, cannot follow a relaunch.
+    private var commandTarget: ProcessIdentity?
+    private var heldTarget: ProcessIdentity?
+    private var targetsApp: Bool { targetApp != nil && keysStayInApp }
+
+    private func withTarget(_ work: () -> ExecOutcome) -> ExecOutcome {
+        guard targetsApp else { return work() }
+        guard let current = boundTarget() else {
+            releaseAll()
+            return ExecOutcome(ok: false, error: "no_target_app", via: "none")
+        }
+        let previous = commandTarget
+        guard (previous == nil || previous == current), (heldTarget == nil || heldTarget == current) else {
+            releaseAll()
+            return ExecOutcome(ok: false, error: "target_changed", via: "none")
+        }
+        commandTarget = current
+        defer { commandTarget = previous }
+        let outcome = work()
+        guard boundTarget() == current, targetAlive(current) else {
+            releaseAll()
+            return outcome.ok || !outcome.observed.isEmpty ? ExecOutcome(ok: false, error: "target_changed", via: "none") : outcome
+        }
+        return outcome
+    }
+
+    /// AX operations can wait for focus or a value to settle. Recheck at each write.
+    private func scoped(_ node: AXNode) -> AXNode {
+        guard let owner = commandTarget else { return node }
+        return node.scoped(to: owner.pid) { [weak self] in
+            guard let self else { return false }
+            return self.boundTarget() == owner && self.targetAlive(owner)
+        }
+    }
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
@@ -284,9 +323,7 @@ public final class Executor {
     // MARK: - Target resolution
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
-        if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
-        }
+        if targetApp != nil { return sharedPID }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
@@ -330,6 +367,13 @@ public final class Executor {
     /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
     /// Without it, typing into a password field is refused (`secure_field`).
     public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, partial: Bool = false) -> ExecOutcome {
+        func run() -> ExecOutcome { executeCommand(cmd, mapping: mapping, confirmed: confirmed, partial: partial) }
+        if cmd.isShow { return run() }
+        if case .open = cmd { return run() }
+        return withTarget(run)
+    }
+
+    private func executeCommand(_ cmd: Command, mapping: Mapping?, confirmed: Bool, partial: Bool) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -343,7 +387,7 @@ public final class Executor {
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
         if mode != .dryRun && mode != .guide {
-            if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
+            if case .press(let keys) = cmd, let why = refusedChord(held.keys + keys) {
                 return ExecOutcome(ok: false, error: why, via: "none")
             }
             if case .type = cmd, shortcutModifierHeld {
@@ -417,7 +461,7 @@ public final class Executor {
             var keysTo: PostTarget?
             if targetApp != nil, restrictClicksToTarget {
                 if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }) {
-                    guard let target = keyTarget() else {
+                    guard let target = commandTarget else {
                         releaseAll()  // keys an earlier `hold` line left down
                         return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                     }
@@ -427,11 +471,10 @@ public final class Executor {
                         releaseAll()
                         return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
                     }
-                    keyGuard = { [unowned self] in self.frontmostPID() == target.pid && self.targetAlive(target) }
-                    keyPID = target.pid
+                    keyGuard = { [unowned self] in self.frontmostPID() == target.pid }
                 }
                 // A release goes where its key went down.
-                keysTo = keyPID.map { .process($0) }
+                keysTo = commandTarget.map { .process($0.pid) }
             }
             let t = clock.now()
             do {
@@ -459,6 +502,7 @@ public final class Executor {
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+        let owner = targetsApp ? commandTarget ?? boundTarget() : nil
         do {
             for e in evs {
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
@@ -466,7 +510,7 @@ public final class Executor {
                 // posted to one process: never, in any acting mode, however the
                 // keys were held. Nor system shortcuts where keys stay in the
                 // app, nor text while cmd or control is down.
-                if e.kind == .keyDown, let key = e.key, let why = Self.refusedChord(held.keys + [key], appOnly: keysStayInApp) {
+                if e.kind == .keyDown, let key = e.key, let why = refusedChord(held.keys + [key]) {
                     throw RefusedKeys(message: why)
                 }
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
@@ -474,6 +518,20 @@ public final class Executor {
                 }
                 let to = Self.isKey(e) ? keysTo ?? target : target
                 if e.kind != .mouseUp, reachesSystemAlert([e], keysTo: to) { throw RefusedKeys(message: Self.systemAlertRefused) }
+                if targetsApp && e.kind != .sleep {
+                    if mode == .drive, e.kind == .mouseDown || e.kind == .mouseDrag || e.kind == .scroll || (e.kind == .mouseUp && e.x != nil) {
+                        guard let stack = windowStack() else { throw RefusedKeys(message: "no_target_app") }
+                        if let off = CaptureSource.offTarget([e], stack: stack, pointer: pointerLocation()) {
+                            throw RefusedKeys(message: Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker).error)
+                        }
+                    }
+                    guard let owner, (heldTarget == nil || heldTarget == owner),
+                          boundTarget() == owner, targetAlive(owner) else {
+                        if mode == .drive, Self.isKey(e) { throw TargetLeftFront() }
+                        throw RefusedKeys(message: "target_changed")
+                    }
+                    if case .process(let pid) = to, pid != owner.pid { throw RefusedKeys(message: "target_changed") }
+                }
                 try poster.post(e, to: to)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
@@ -490,6 +548,7 @@ public final class Executor {
                     pressedAt = nil
                 default: break
                 }
+                heldTarget = held.isEmpty ? nil : owner
                 if let at { lastPoint = at }
             }
         } catch {
@@ -510,7 +569,7 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .inspect:
             guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
-            let node = AXNode.application(pid: pid).element(at: p)
+            let node = scoped(AXNode.application(pid: pid)).element(at: p)
             return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
         default:
             break
@@ -527,7 +586,7 @@ public final class Executor {
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
-        let app = AXNode.application(pid: pid)
+        let app = scoped(AXNode.application(pid: pid))
         // A password view can sit inside the app's own window, drawn by the
         // system's process: its elements name that process.
         if planned.contains(where: Self.isKey), let f = app.focused, asksForSystem(f.pid) { return fail(Self.systemAlertRefused) }
@@ -746,7 +805,7 @@ public final class Executor {
 
     func focusNode(_ n: AXNode) -> Bool {
         guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
-        let app = AXNode.application(pid: n.pid)
+        let app = scoped(AXNode.application(pid: n.pid))
         return waitFocused { app.focused.map { CFEqual($0.element, n.element) } ?? false }
     }
 
@@ -1211,6 +1270,8 @@ public final class Executor {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
+        // Launch Services addresses a bundle, never a particular running instance.
+        if processOnly { return fail("off_target_app") }
         let target: OpenTarget
         do {
             if let url = try OpenTarget.linkURL(name) {
@@ -1301,6 +1362,7 @@ public final class Executor {
     public func copyPicture(_ png: Data?) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         if mode == .guide { return fail(Self.guideRefusal) }
+        if processOnly { return fail("off_target_app") }
         guard let png, !png.isEmpty, png.count <= Self.maxClipboardPNG,
               png.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { return fail("bad_command: copy came without a picture") }
         if mode == .dryRun {
@@ -1347,6 +1409,13 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false, confirmed: Bool = false) -> ExecOutcome {
+        withTarget {
+            executeBoundElement(cmd, node: scoped(node), expected: expected, mapping: mapping, axOnly: axOnly, confirmed: confirmed)
+        }
+    }
+
+    private func executeBoundElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
+                                     axOnly: Bool, confirmed: Bool) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -1356,7 +1425,7 @@ public final class Executor {
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         // Without a target app, the app the table was read from.
-        let named = targetApp.map { Apps.find($0)?.processIdentifier } ?? NSRunningApplication(processIdentifier: expected.pid)?.processIdentifier
+        let named = targetApp == nil ? NSRunningApplication(processIdentifier: expected.pid)?.processIdentifier : sharedPID
         guard let pid = named else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
@@ -1460,8 +1529,7 @@ public final class Executor {
     public lazy var typesIntoSecureField: () -> Bool = { [unowned self] in self.focusIsSecure() }
 
     func focusIsSecure() -> Bool {
-        let pid: pid_t? = mode == .drive ? (targetApp.flatMap { Apps.find($0)?.processIdentifier } ?? frontmostPID())
-                                         : targetPID(at: nil)
+        let pid = mode == .drive && (targetApp == nil || !restrictClicksToTarget) ? frontmostPID() : targetPID(at: nil)
         let lastSecure = pid.map { p in lastFocused.map { $0.pid == p && $0.isSecure } ?? false } ?? false
         return Self.secureOrUnread(pid: pid, lastSecure: lastSecure, read: { p in
             SecureFieldMask.enableManualAccessibility(pid: p)  // Electron apps list their fields only then
@@ -1569,18 +1637,35 @@ public final class Executor {
         selectedAll = nil
         let names = held.names
         guard !names.isEmpty else { return [] }
-        // Esc twice, a takeover, a closed connection or a crash: the button
-        // goes back to where it went down before it is let go.
-        let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
+        // Return to the press point only if the original app still owns it.
+        let restore = pressedAt.flatMap { point -> CGPoint? in
+            guard let owner = heldTarget else { return point }
+            guard boundTarget() == owner, targetAlive(owner) else { return nil }
+            if mode == .drive {
+                guard let stack = windowStack(),
+                      stack.first(where: { $0.contains(Double(point.x), Double(point.y)) })?.isTarget == true else { return nil }
+            }
+            return point
+        }
+        let evs = EventPlanner.releaseAll(&held, at: restore.map { (x: Double($0.x), y: Double($0.y)) })
         pressedAt = nil
+        let owner = heldTarget
+        heldTarget = nil
         switch mode {
         case .dryRun, .guide: break
         case .drive:
             // Private Drive posted keys to the shared app: release them there.
-            let keys: PostTarget = keyPID.map { .process($0) } ?? .system
-            for e in evs { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
+            for e in evs {
+                if Self.isKey(e), let owner {
+                    if targetAlive(owner) { try? poster.post(e, to: .process(owner.pid)) }
+                } else {
+                    try? poster.post(e, to: .system)
+                }
+            }
         case .background:
-            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
+            if let pid = owner?.pid ?? lastPID {
+                for e in evs where owner.map(targetAlive) ?? true { try? poster.post(e, to: .process(pid)) }
+            }
         }
         return names
     }
