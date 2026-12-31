@@ -1423,7 +1423,9 @@ class Session:
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    moved = await b.screen_moved()
+                    # Any change moves a frame (a video, a caret): the app's word that
+                    # its content stayed in place counts for more.
+                    moved = False if b.unconfirmed else await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)

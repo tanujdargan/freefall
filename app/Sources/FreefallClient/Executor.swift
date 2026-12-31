@@ -567,6 +567,9 @@ public final class Executor {
         if planned.contains(where: { $0.kind == .mouseDown }), let p = cursor, overWebPage(pid, p) {
             return fail(Self.webClickRefused)
         }
+        var marks: [() -> CGPoint?] = []
+        if case .scroll = cmd, let p = cursor { marks = scrollMarks(pid, p) }
+        let marked = marks.map { $0() }
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -578,8 +581,38 @@ public final class Executor {
         var observed: [String: String] = ["pid": String(pid)]
         // Nothing says whether the app took a posted button; Chrome's own window does not.
         if planned.contains(where: { $0.kind == .mouseDown }) { observed["unverified"] = "true" }
+        if marked.contains(where: { $0 != nil }), !waitUntil(scrollSettleTimeout, { Self.moved(marks, from: marked) }) {
+            observed["unverified"] = "true"
+        }
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    /// How long the content under a scroll may take to move.
+    var scrollSettleTimeout: TimeInterval = 0.8
+
+    /// Where the content around a scroll's point is now: elements at and near
+    /// it. Empty when the app names none. Replaceable in tests.
+    var scrollMarks: (pid_t, CGPoint) -> [() -> CGPoint?] = { pid, p in
+        let app = AXNode.application(pid: pid)
+        var found: [AXNode] = []
+        for dy in [0.0, -60, 60, -120, 120] {
+            guard let n = app.element(at: CGPoint(x: p.x, y: p.y + dy)), !Executor.scrollFrames.contains(n.role),
+                  !found.contains(where: { CFEqual($0.element, n.element) }) else { continue }
+            found.append(n)
+        }
+        return found.map { n in { n.frame?.origin } }
+    }
+
+    /// What stays in place while its content scrolls.
+    static let scrollFrames: Set<String> = ["AXApplication", "AXWindow", "AXScrollArea", "AXScrollBar", "AXWebArea"]
+
+    /// One is enough: a page can keep a header or a sidebar in place.
+    static func moved(_ marks: [() -> CGPoint?], from before: [CGPoint?]) -> Bool {
+        zip(marks, before).contains { mark, was in
+            guard let was, let now = mark() else { return false }
+            return abs(now.x - was.x) >= 1 || abs(now.y - was.y) >= 1
+        }
     }
 
     /// A Background click inside a web page that nothing there takes.

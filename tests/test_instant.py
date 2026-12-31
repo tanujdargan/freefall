@@ -469,6 +469,25 @@ def test_scroll_down_is_done_only_when_the_screen_moves(monkeypatch, mode):
     asyncio.run(run())
 
 
+def test_a_changed_frame_is_no_proof_when_the_client_saw_nothing_scroll(monkeypatch):
+    """Live: the page got no wheel event, something else on screen moved, and
+    "scroll down" was reported done."""
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            s.cfg.app_response_timeout_s = 0.3
+            await send(ws, "input.text.append", text="scroll down")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            result = dict(cmd_id=c["cmd_id"], at=1, ok=True, error="", observed={"unverified": "true"})
+            await send(ws, "computer.command.results", results=[result])
+            await page_moved(ws, s, "gray")
+            err = await until(ws, "error", code="instant")
+            assert "nothing on screen moved" in err["message"]
+
+    asyncio.run(run())
+
+
 def test_dry_run_scroll_does_not_wait_for_the_screen(monkeypatch):
     NoNetwork(monkeypatch)
 

@@ -42,6 +42,23 @@ import Testing
         return (ex, poster)
     }
 
+    @Test func aScrollCountsOnlyWhenTheContentMoved() {
+        let still = CGPoint(x: 10, y: 80), before = [still, CGPoint(x: 10, y: 300), nil]
+        func marks(_ now: [CGPoint?]) -> [() -> CGPoint?] { now.map { p in { p } } }
+        #expect(Executor.moved(marks([still, CGPoint(x: 10, y: 120), nil]), from: before))  // a header that stays is no "no"
+        #expect(!Executor.moved(marks(before), from: before))
+        #expect(!Executor.moved(marks([nil, nil, still]), from: before))  // unreadable is no proof
+    }
+
+    @Test func aScrollPostedToAnAppNamesItsWindowAsAClickDoes() throws {
+        let poster = CGEventPoster()
+        poster.windowAt = { _, _ in 7 }
+        let ev = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: -3, wheel2: 0, wheel3: 0))
+        poster.address(ev, to: .process(42), at: .zero)
+        #expect(ev.getIntegerValueField(CGEventPoster.windowUnderPointer) == 7)
+        #expect(ev.getIntegerValueField(CGEventPoster.windowThatCanHandle) == 7)
+    }
+
     @Test func fillingAOneLineFieldReplacesWhatItHeld() {
         let (ex, _) = executor()
         for start in ["1", "2", "", "12 old words"] {

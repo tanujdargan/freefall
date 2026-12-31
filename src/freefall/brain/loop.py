@@ -2959,6 +2959,11 @@ class Brain:
             self._last_mutating_cmd = None
         return no_change
 
+    @property
+    def unconfirmed(self) -> bool:
+        """The client looked and did not see the last action take effect."""
+        return self._unverified
+
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
         shows it (or one was counted since), False when newer frames came and
