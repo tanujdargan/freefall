@@ -790,7 +790,7 @@ public final class Executor {
            !(mode == .drive && inWebPage(item)) {
             if asksForSystem(item.pid) { return ExecOutcome(ok: false, error: Self.systemAlertRefused, via: "none") }
             if pressMenuItem(item) {
-                return ExecOutcome(ok: true, via: "ax", postedAt: clock.now(), observed: item.summary, cursor: cursor)
+                return axPressResult(item, at: clock.now(), via: "ax", cursor: cursor)
             }
         }
         switch mode {
@@ -1051,13 +1051,19 @@ public final class Executor {
         }
         let app = AXNode.application(pid: pid)
 
+        if case .type(let text) = cmd, !text.isEmpty {
+            return backgroundType(text, pid: pid, app: app, planned: planned)
+        }
+
         // Chromium browsers and Electron apps: their pages take no mouse
         // events posted to the process, and show their tree to Accessibility
         // only once asked (public #2526, #2137, #1297).
         let web = planned.contains(where: { $0.kind == .mouseDown }) && webContentApp(pid)
         if web { exposeWebTree(pid) }
 
-        // AX first.
+        // AX first. A browser address bar must see a key event for both
+        // editing and Return. Never send both AXConfirm and a key.
+        var beforeKey: (() -> Bool)?
         switch preferAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor {
@@ -1070,12 +1076,11 @@ public final class Executor {
                     if let out = axClickAt(pid, p, web, planned) { return out }
                 }
             }
-        case .type(let text):
-            if let out = backgroundAXType(text, app: app, planned: planned) { return out }
         case .press(let keys) where Self.isSelectAll(keys, held: planHeld):
             if let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
                 guard let process = ProcessIdentity.of(pid) else { return fail("stale_target") }
-                return selectAll(field: AXTextField(node), pid: pid, planned: planned) { requested in
+                let keysOnly = typesAsKeys(role: node.role, pid: pid, inWebPage: { self.inWebPage(node) })
+                return selectAll(field: AXTextField(node), pid: pid, planned: planned, keysOnly: keysOnly) { requested in
                     guard ProcessIdentity.stillBound(process, current: ProcessIdentity.of(pid)),
                           let focused = app.focused, focused.pid == pid, CFEqual(focused.element, node.element),
                           focused.isText, !focused.isSecure, focused.enabled else { return false }
@@ -1083,7 +1088,10 @@ public final class Executor {
                 }
             }
         case .press(let keys) where keys.count == 1:
-            if let out = axPress(keys[0], app: app, planned: planned) { return out }
+            if keys[0] == "return", let node = app.focused, node.pid == pid, !node.isSecure,
+               typesAsKeys(role: node.role, pid: pid, inWebPage: { self.inWebPage(node) }) {
+                beforeKey = AXTextField(node, app: app).isFocused
+            } else if let out = axPress(keys[0], app: app, planned: planned) { return out }
         case .scroll(_, _, let dx, let dy) where held.isEmpty:
             // A scroll posted to the process moves nothing (public #2673).
             if let p = cursor {
@@ -1105,14 +1113,12 @@ public final class Executor {
         }
 
         // Fallback: events to the process; the real pointer stays put.
-        if case .type(let text) = cmd, !text.isEmpty {
-            return backgroundTypeFallback(text, planned: planned, pid: pid, field: backgroundField(app: app),
-                                          cursor: cursor)
-        }
         let copy = copyProbe(cmd, keysPID: pid)
         let t = clock.now()
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+        } catch is TargetLeftFront {
+            return fail("stale_target")
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
@@ -1124,27 +1130,23 @@ public final class Executor {
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
-    /// The focused (or last focused) text field of the target app, as the
-    /// seam `backgroundAXType` / `backgroundTypeFallback` operate on.
-    func backgroundField(app: AXNode) -> AXTextField? {
-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
-        guard let node = candidates.first else { return nil }
-        return AXTextField(node, app: app)
-    }
-
-    /// AX typing for background `type`: try the focused field, else
-    /// `lastFocused`. If AX inserts nothing while that field is not focused,
-    /// focus it through AX and retry once before falling back to pid events.
-    func backgroundAXType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        guard !text.isEmpty else { return nil }
+    /// Address bars need an actual edit, even when typing into an already
+    /// focused field. Never post the address to a remembered, unfocused field.
+    func backgroundType(_ text: String, pid: pid_t, app: AXNode, planned: [OSEvent]) -> ExecOutcome {
         let focused = app.focused
-        let candidates = [focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
-        guard let node = candidates.first else { return nil }
+        let candidates = [focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == pid }
+        guard let node = candidates.first else {
+            return backgroundTypeFallback(text, planned: planned, pid: pid, field: nil)
+        }
         let field = AXTextField(node, app: app)
-        let isFocused = focused.map { $0.isText && $0.pid == app.pid && CFEqual($0.element, node.element) } ?? false
-        return backgroundAXType(text, focusedField: isFocused ? field : nil,
-                                lastFocusedField: isFocused ? nil : field,
-                                planned: planned, onRefocus: { self.lastFocused = node })
+        if !field.isSecure, typesAsKeys(role: node.role, pid: pid, inWebPage: { self.inWebPage(node) }) {
+            return backgroundTypeFallback(text, planned: planned, pid: pid, field: field, beforeKey: field.isFocused)
+        }
+        let isFocused = focused.map { CFEqual($0.element, node.element) } ?? false
+        if preferAX, let out = backgroundAXType(text, focusedField: isFocused ? field : nil,
+                                                lastFocusedField: isFocused ? nil : field,
+                                                planned: planned, onRefocus: { self.lastFocused = node }) { return out }
+        return backgroundTypeFallback(text, planned: planned, pid: pid, field: field)
     }
 
     /// Testable seam for background AX typing: choose the focused field if
@@ -1162,7 +1164,8 @@ public final class Executor {
     /// through AX that the target field received `text`. A secure field is
     /// never read back or logged: posted events are trusted as they are.
     func backgroundTypeFallback(_ text: String, planned: [OSEvent], pid: pid_t, field: AXTextField?,
-                                observed base: [String: String] = [:], cursor: CGPoint? = nil) -> ExecOutcome {
+                                observed base: [String: String] = [:], cursor: CGPoint? = nil,
+                                beforeKey: (() -> Bool)? = nil, replacing: Bool = false) -> ExecOutcome {
         let before: String?
         if let field, !field.isSecure {
             before = field.readValue() ?? ""
@@ -1170,8 +1173,12 @@ public final class Executor {
             before = nil
         }
         let t = clock.now()
+        let postedBefore = postedCount
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+        } catch is TargetLeftFront {
+            return ExecOutcome(ok: false, error: "stale_target", via: postedCount == postedBefore ? "none" : "pid-events",
+                               planned: planned, cursor: cursor)
         } catch {
             return ExecOutcome(ok: false, error: "\(error)", via: "none", planned: planned, cursor: cursor)
         }
@@ -1209,7 +1216,8 @@ public final class Executor {
                                observed: observed, planned: planned, cursor: cursor)
         }
         let seen = waitForAXValue(field, timeout: timeout, matching: {
-            Self.didAXInsert(expected, before: before, after: $0, requireCountIncrease: true)
+            if replacing && !clearsOnSend { return Self.normalizeAXText($0) == Self.normalizeAXText(expected) }
+            return Self.didAXInsert(expected, before: before, after: $0, requireCountIncrease: true)
                 || (clearsOnSend && heldTextBefore && Self.isClearedAXValue($0))
         })
         guard let after = seen else {
@@ -1333,7 +1341,11 @@ public final class Executor {
     }
     /// Asks the app to build its pages' accessibility tree (once per process;
     /// set back when the session ends). Replaceable in tests.
-    var exposeWebTree: (pid_t) -> Void = { SecureFieldMask.enableManualAccessibility(pid: $0) }
+    let browserAccessibility = BrowserAccessibility()
+    lazy var exposeWebTree: (pid_t) -> Void = { [unowned self] pid in
+        SecureFieldMask.enableManualAccessibility(pid: pid)
+        self.browserAccessibility.prepare(pid: pid, bundleID: self.bundleIDOf(pid))
+    }
     /// The AX press or focus for a left click at a global point, or nil when
     /// none applies. `web`: a page in a Chromium browser or an Electron app.
     /// Replaceable in tests.
@@ -1497,9 +1509,9 @@ public final class Executor {
         return !inWebPage()
     }
 
-    /// `type #N` in Drive into a browser's address bar: keys only, never AX insert.
+    /// A browser address bar gets keys in both acting modes.
     func typesAsKeys(role: String?, pid: pid_t, inWebPage: () -> Bool) -> Bool {
-        mode == .drive && Self.browserAddressBar(role: role, bundleID: bundleIDOf(pid), inWebPage: inWebPage)
+        (mode == .drive || mode == .background) && Self.browserAddressBar(role: role, bundleID: bundleIDOf(pid), inWebPage: inWebPage)
     }
 
     /// The app's bundle id. Replaceable in tests.
@@ -2140,6 +2152,36 @@ public final class Executor {
     /// wrap images, text and groups (a thumbnail is often 5 levels down).
     static let webLevels = 8
 
+    /// An Accessibility acknowledgement in a browser can leave the page
+    /// unchanged. Let the brain check it like a click posted to the process.
+    func axPressResult(_ node: AXNode, at time: Double, via: String = "ax-press", planned: [OSEvent] = [], cursor: CGPoint?) -> ExecOutcome {
+        var observed = node.summary
+        if mode == .background, let bundle = bundleIDOf(node.pid), Self.addressBarBrowsers.contains(bundle) {
+            observed["browser_click"] = "true"
+        }
+        return ExecOutcome(ok: true, via: via, postedAt: time, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    /// A select-only web combo reports itself as a text field. Giving it
+    /// focus leaves the list closed. Press it once and read back the menu.
+    func backgroundPicker(_ node: AXNode, role: String, planned: [OSEvent] = [], cursor: CGPoint?,
+                          axOnly: Bool = false) -> ExecOutcome? {
+        guard mode == .background, Self.selectOnlyCombo(role: role, editable: { self.editableInPage(node) }),
+              inWebPage(node) else { return nil }
+        if axOnly { return Self.axFocusFailed }
+        let wasOpen = webMenuOpen(node)
+        let t = clock.now()
+        guard pressMenuItem(node) else {
+            return ExecOutcome(ok: false, error: "menu press failed", via: "ax-press", planned: planned, cursor: cursor)
+        }
+        var out = axPressResult(node, at: t, planned: planned, cursor: cursor)
+        let state = waitWebMenu(node, wasOpen: wasOpen)
+        noteWebMenu(node, state: state)
+        out.observed["menu"] = state
+        if state == "not_opened" || (wasOpen && state == "opened") { out.observed["unverified"] = "true" }
+        return out
+    }
+
     /// Press a button-like element, or focus a text element, up from the
     /// hit: 4 levels, or in a page (`web`) 8 levels, where any element with
     /// a press action counts (Chromium gives it to rows, cards and anything
@@ -2152,17 +2194,19 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: Self.systemAlertRefused, via: "none", planned: planned, cursor: cursor)
             }
             if n.isText {
+                if let out = backgroundPicker(n, role: n.role, planned: planned, cursor: cursor) { return out }
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
                 lastFocused = n
                 var obs = n.summary
                 obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
+                if obs["focused"] == "false" { obs["unverified"] = "true" }
                 return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
             }
             if web || AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
                 guard n.perform(kAXPressAction) else { return nil }
-                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
+                return axPressResult(n, at: t, planned: planned, cursor: cursor)
             }
             // A sidebar or table row has no AXPress: select it (public #1297).
             let t = clock.now()
@@ -2335,6 +2379,7 @@ public final class Executor {
         let matchesFocus: (AXNode?) -> Bool
         let range: NSRange
         let valueHash: Int  // detect edits without retaining the field's text
+        let keysOnly: Bool
     }
 
     static func isSelectAll(_ keys: [String], held: HeldState) -> Bool {
@@ -2343,7 +2388,8 @@ public final class Executor {
 
     /// A background app can ignore posted shortcuts. Verify the selection
     /// in the field before acknowledging Cmd+A.
-    func selectAll(field: AXTextField, pid: pid_t, planned: [OSEvent], matchesFocus: @escaping (AXNode?) -> Bool) -> ExecOutcome {
+    func selectAll(field: AXTextField, pid: pid_t, planned: [OSEvent], keysOnly: Bool = false,
+                   matchesFocus: @escaping (AXNode?) -> Bool) -> ExecOutcome {
         selectedAll = nil
         let t = clock.now()
         guard !field.isSecure, matchesFocus(nil), let value = field.readValue() else {
@@ -2353,7 +2399,8 @@ public final class Executor {
         guard field.isSettable(kAXSelectedTextRangeAttribute), field.setRange(range), field.readRange() == range else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "none")
         }
-        selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
+        selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue,
+                                  keysOnly: keysOnly)
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
     }
 
@@ -2365,6 +2412,16 @@ public final class Executor {
               let value = field.readValue(), value.utf16.count == selection.range.length,
               value.hashValue == selection.valueHash, field.readRange() == selection.range else {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
+        }
+        if selection.keysOnly {
+            // Element commands supply no preplanned events. Use the same
+            // planner, per-key focus check and read-back as ordinary typing.
+            var state = held
+            guard !text.isEmpty, let events = try? EventPlanner.plan(.type(text: text), mapping: nil, held: &state) else {
+                return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
+            }
+            return backgroundTypeFallback(text, planned: events, pid: pid, field: field,
+                                          beforeKey: { selection.matchesFocus(requested) }, replacing: true)
         }
         let t = clock.now()
         let expected = Self.normalizeAXText(text)
@@ -3203,6 +3260,7 @@ public final class Executor {
             // menu's button again, closing it. A page's combo box that takes
             // no typing (a ticket type list) is such an opener: AX focus is
             // all a press gave it, and its list never opened.
+            if let picker = backgroundPicker(node, role: now.role, cursor: center, axOnly: axOnly) { return picker }
             let combo = mode == .drive && Self.selectOnlyCombo(role: node.role, editable: { self.editableInPage(node) })
             let web: WebMenuPart? = combo ? .opener : (mode == .drive && !node.isText ? Self.webMenuPart(role: node.role) : nil)
             let inPage = web != nil && inWebPage(node)
@@ -3271,7 +3329,7 @@ public final class Executor {
                     }
                 }
             } else if !node.isText, !(inPage && web == .item), node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
-                out = ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
+                out = axPressResult(node, at: t, cursor: center)
             } else {
                 // A page's menu item is clicked only where it holds still and
                 // is what the app hits at its centre: a menu that animates or

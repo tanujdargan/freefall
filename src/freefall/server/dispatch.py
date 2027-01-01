@@ -1233,21 +1233,33 @@ class SessionBrain(Brain):
         await self.ask_drive("keys", cmd)
         return True
 
+    @staticmethod
+    def _click_point(cmd: Command) -> tuple[int, int] | None:
+        if cmd.verb in ("click", "double") and "x" in cmd.args:
+            return cmd.args["x"], cmd.args["y"]
+        if cmd.verb == "el_press" and (el := cmd.args.get("element")) and {"x", "y", "w", "h"} <= el.keys():
+            return el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+        return None
+
     def _same_misses(self, cmd) -> int:
-        if cmd.verb not in ("click", "double") or "x" not in cmd.args:
+        if (point := self._click_point(cmd)) is None:
             return 0
-        x, y = cmd.args["x"], cmd.args["y"]
+        x, y = point
         return sum(max(abs(x - a), abs(y - b)) <= 8 for a, b in self._missed_clicks)
 
-    def _missed_click(self, cmd) -> None:
+    def _missed_click(self, cmd, *, refused=False) -> None:
         # A Tab or arrow between failed clicks resets the consecutive-refusal
         # counter, even when it only moved focus. Count failed clicks separately.
-        if cmd.verb not in ("click", "double") or "x" not in cmd.args:
+        if (point := self._click_point(cmd)) is None:
             return
-        self._missed_clicks.append((cmd.args["x"], cmd.args["y"]))
-        if len(self._missed_clicks) > MAX_RECOVERIES:
+        self._missed_clicks.append(point)
+        # If the client found no control on the retry, nothing was posted.
+        # Don't spend another turn drawing a target we won't click again.
+        # An acknowledged click may still be settling on the next frame.
+        repeated = self._same_misses(cmd) >= 2
+        if len(self._missed_clicks) > MAX_RECOVERIES or (refused and repeated):
             self.killswitch.trigger(NEEDS_POINTER)
-        elif self._same_misses(cmd) >= 2:
+        elif repeated:
             self.feedback.append(
                 "That click did nothing twice. Try a different control or say that this page needs Drive mode."
             )
@@ -1257,13 +1269,28 @@ class SessionBrain(Brain):
         changes nothing on screen, twice in one task, becomes the Drive ask
         (reason pointer). The app may ignore input it gets in the background;
         only the real pointer and keyboard can do that step. The same check
-        as the "No visible screen change" feedback; AX lines never count."""
-        cmd, via = self._last_mutating_cmd, self._last_mutating_via
+        as the "No visible screen change" feedback. Browser AX presses also
+        count toward the retry limit on clients without the Drive ask."""
+        cmd, via, timing = self._last_mutating_cmd, self._last_mutating_via, self._last_mutating_timing
         no_change = await super()._settle()
+        click = cmd is not None and cmd.verb in ("click", "double", "el_press")
+        if no_change and timing is not None:
+            # A successful OS call only acknowledges delivery. Correct the step
+            # that was actually checked, even if a later line was refused.
+            await self.report(timing, effect="unchanged")
+        elif (
+            timing is not None
+            and cmd is not None
+            and (
+                (cmd.verb == "press" and loop_mod.RETURN_KEYS.intersection(cmd.args.get("keys", ())))
+                or (click and timing.extra.get("browser_click"))
+            )
+            and self._moved_since_mutation(self._last_posted_client_t)
+        ):
+            await self.report(timing, effect="changed")
         if (
-            cmd is not None
-            and cmd.verb in ("click", "double")
-            and via == "pid-events"
+            click
+            and (via == "pid-events" or (timing is not None and timing.extra.get("browser_click")))
             and self.cfg.background
             and self._turn_no > 0
             and not self.cfg.dry_run
@@ -1966,7 +1993,9 @@ class SessionBrain(Brain):
                 and not self.cfg.dry_run
                 and not self.drive_can_ask()
             ):
-                self._missed_click(cmd)
+                self._missed_click(cmd, refused=True)
+                if self.killswitch.stopped:
+                    return
             if timing.extra.get("focus_not_text") and self._count_refusal() < MAX_RECOVERIES:
                 # A type line refused because the focus read named a button or
                 # another control that takes no text (Brain._refuse_not_text):
@@ -2059,8 +2088,10 @@ class SessionBrain(Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             if self._turn_no >= 1 and task_mode(self) == "background" and not self.cfg.dry_run:
-                if cmd.verb in ("el_press", "el_type", "type", "open") or (
-                    cmd.verb in ("click", "double") and self._last_mutating_via != "pid-events"
+                if cmd.verb in ("el_type", "type", "open") or (
+                    cmd.verb in ("click", "double", "el_press")
+                    and self._last_mutating_via != "pid-events"
+                    and not timing.extra.get("browser_click")
                 ):
                     self._missed_clicks.clear()
                 if self._missed_clicks and cmd.verb == "press" and "tab" in cmd.args["keys"]:
@@ -2174,7 +2205,7 @@ class SessionBrain(Brain):
         with suppress(Exception):  # the log never stops a task
             await s.emit("model.call", **record)
 
-    async def report(self, timing):
+    async def report(self, timing, *, effect=None):
         cmd_id = timing.extra.get("cmd_id")
         if cmd_id is None:
             # Refused in the brain before it got a command id (a system
@@ -2194,6 +2225,7 @@ class SessionBrain(Brain):
             disp=c["dispatch"],
             app=c["app_response"],
             fb=c["feedback"],
+            **({"effect": effect} if effect else {}),
         )
 
     async def report_updates(self):

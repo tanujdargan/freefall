@@ -3058,6 +3058,7 @@ class Brain:
         self.acted: list[tuple[Command, ExecResult]] = []
         # The client's observed.via for the last line in _last_mutating_cmd.
         self._last_mutating_via: str | None = None
+        self._last_mutating_timing: ActionTiming | None = None
         # The address of the last acting line, when it was an open of a URL,
         # and when it ran (OPEN_AGAIN_S); any other acting line clears it.
         self._last_open_url: tuple[str, float] | None = None
@@ -8794,6 +8795,9 @@ class Brain:
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._last_mutating_via = res.via
+                self._last_mutating_timing = timing
+                if observed.get("browser_click") == "true":
+                    timing.extra["browser_click"] = True
                 self._seq_at_mutation = seq0
                 if cmd.verb != "copy":
                     self._input_seq, self._input_client_t = seq0, res.posted_client_t
@@ -12119,7 +12123,7 @@ class Brain:
                 finder_rename = done_proof._NAME_TASK.search(str(getattr(self, "task", "") or "")) is not None and (
                     FINDER_BUNDLE_ID in (self.last_front_bundle(), getattr(self, "_plan_app", None))
                 )
-                if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                if cmd.verb == "press" and RETURN_KEYS.intersection(cmd.args.get("keys", ())):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "

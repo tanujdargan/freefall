@@ -24,6 +24,7 @@ from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_
 from freefall.types import Frame
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, failure_message, history_hint
 from brain_host import as_brain_host
+from test_elements import SEARCH, table
 from test_server import ack, client, send, until
 
 import base64
@@ -164,16 +165,25 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
         ([["click 40 40"], ["click 46 43"], ['done "Opened"']], 2, False),
         ([["click 40 40"], ["click 46 43"], ["press tab", "press return"], ["click 40 40"]], 3, False),
         ([["click 40 40"], ["click 46 43"], ["click 90 80"], ['done "Opened"']], 3, True),
+        ([["click 41 41"], ["click 43 43"], ["click 45 45"], ['done "Opened"']], 2, False),
     ],
 )
 def test_background_recovery_needs_a_click_that_works(monkeypatch, turns, issued, completed):
     as_brain_host(monkeypatch, "macos")
     planner(monkeypatch, turns, [])
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
-    actions = []
+    actions, accepted, unchanged, changed, navigated = [], [], [], [], []
 
     async def run():
         async with client("background", platform="macos") as (_, s):
+            emit = s.emit
+
+            async def report(kind, **data):
+                if kind == "clock.report" and data.get("effect") == "unchanged":
+                    unchanged.append(data["cmd_id"])
+                if kind == "clock.report" and data.get("effect") == "changed":
+                    changed.append(data["cmd_id"])
+                await emit(kind, **data)
 
             async def request(key, kind, timeout, *, cmds):
                 line = cmds[0]["line"]
@@ -184,7 +194,14 @@ def test_background_recovery_needs_a_click_that_works(monkeypatch, turns, issued
                 s.ring.push(Frame(f.jpeg, f.width, f.height, s.clock.now(), changed=moved, display=f.display, meta={}))
                 if line == "click 40 40":
                     return {"ok": False, "error": "background_web_click: no control"}
+                if moved:
+                    navigated.append(cmds[0]["cmd_id"])
+                    return {"ok": True, "observed": {"via": "ax-press", "browser_click": "true"}}
+                if line in ("click 41 41", "click 43 43", "click 45 45"):
+                    accepted.append(cmds[0]["cmd_id"])
+                    return {"ok": True, "observed": {"via": "ax-press", "browser_click": "true"}}
                 if line == "click 46 43":
+                    accepted.append(cmds[0]["cmd_id"])
                     return {"ok": True, "observed": {"via": "pid-events"}}
                 return {"ok": True}
 
@@ -192,16 +209,56 @@ def test_background_recovery_needs_a_click_that_works(monkeypatch, turns, issued
             s.cfg.app_response_timeout_s = 0.01
             s.cfg.max_turns = 5
             monkeypatch.setattr(s, "request", request)
+            monkeypatch.setattr(s, "emit", report)
             brain = s.brain(planning=True)
             brain.cfg.early_done_threshold = None
             return await brain.run("Open the photo")
 
     result = asyncio.run(run())
     assert len(actions) == issued and "press return" not in actions
+    assert unchanged == accepted
+    assert changed == navigated
     if completed:
         assert result.status == "done"
     else:
         assert result.status == "stuck" and failure_message(result) == "Stopped: this page needs Drive mode"
+
+
+def test_a_numbered_press_and_a_point_share_the_same_miss_limit(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+            brain = s.brain(planning=True)
+            brain._missed_click(parse_line("press #2", elements=table(SEARCH)))
+            brain._missed_click(parse_line("click 104 18"))
+            assert brain._same_misses(parse_line("click 105 18")) == 2
+            assert brain._same_misses(parse_line("click 120 18")) == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("unnamed_points_run")
+def test_a_second_refused_web_click_at_the_same_target_needs_no_third_plan(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 40 40"], ["click 42 43"], ["click 40 40"]], seen)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+
+            async def request(key, kind, timeout, *, cmds):
+                return {"ok": False, "error": "background_web_click: no control"}
+
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            return await s.brain(planning=True).run("Follow the link")
+
+    result = asyncio.run(run())
+    assert len(seen) == 2
+    assert result.status == "stuck" and failure_message(result) == "Stopped: this page needs Drive mode"
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

@@ -1055,7 +1055,8 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// memory and CPU while on, so the value is read first, set only when off,
     /// and set back afterwards (`restoreManualAccessibility`). Once per
     /// process, or again after `ManualLedger.retryAfter` when the set failed.
-    /// (AXEnhancedUserInterface is never set: it changes window behaviour.)
+    /// Capture never requests the enhanced interface. Only Background input
+    /// needs web actions, scoped to supported browsers in BrowserAccessibility.
     /// `force`: whatever the app (its focused page showed no content).
     static func enableManualAccessibility(pid: pid_t, force: Bool = false) {
         manualLock.lock()

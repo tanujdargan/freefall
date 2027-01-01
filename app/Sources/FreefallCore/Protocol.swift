@@ -914,6 +914,7 @@ public struct ClockReport: Codable, Equatable, Sendable {
     public var disp: Double?
     public var app: Double?
     public var fb: Double?
+    public var effect: String?
 }
 
 /// `model.call`: one model request is over, for the activity log (only with

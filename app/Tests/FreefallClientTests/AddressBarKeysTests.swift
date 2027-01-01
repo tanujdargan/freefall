@@ -6,7 +6,7 @@ import Testing
 
 /// A live web run typed a URL into the browser's address bar with `type #N`:
 /// AX put the text there and the bar showed it, but Return opened nothing,
-/// since the browser goes only to an address typed as keys. In Drive a
+/// since the browser goes only to an address typed as keys. In both modes a
 /// browser's address bar now gets keys, never AX insert. A field of the page
 /// itself, and any field of another app, keep AX insert first. Nothing
 /// reaches the OS here: the bundle id, the page check and the poster are stubs.
@@ -35,9 +35,14 @@ import Testing
         #expect(!drive(bundle: "com.apple.Safari").typesAsKeys(role: "AXComboBox", pid: 42, inWebPage: { true }))
     }
 
-    /// Another app's text field, a browser element that is not a text field,
-    /// an app with no bundle id, and Background mode: unchanged, and the page
-    /// is not even looked for.
+    @Test func backgroundAlsoDistinguishesTheBarFromPageFields() {
+        let background = Executor(mode: .background)
+        background.bundleIDOf = { _ in Self.chrome }
+        #expect(background.typesAsKeys(role: "AXTextField", pid: 42, inWebPage: { false }))
+        #expect(!background.typesAsKeys(role: "AXTextField", pid: 42, inWebPage: { true }))
+    }
+
+    /// No page lookup outside a browser's text fields.
     @Test func otherFieldsAreUnchanged() {
         var looked = 0
         let page: () -> Bool = { looked += 1; return false }
@@ -46,10 +51,44 @@ import Testing
         #expect(!drive(bundle: Self.chrome).typesAsKeys(role: "AXButton", pid: 42, inWebPage: page))
         #expect(!drive(bundle: Self.chrome).typesAsKeys(role: nil, pid: 42, inWebPage: page))
         #expect(!drive(bundle: nil).typesAsKeys(role: "AXTextField", pid: 42, inWebPage: page))
-        let background = Executor(mode: .background)
-        background.bundleIDOf = { _ in Self.chrome }
-        #expect(!background.typesAsKeys(role: "AXTextField", pid: 42, inWebPage: page))
         #expect(looked == 0)
+    }
+
+    @Test func backgroundAddressReplacementPostsOnlyToTheVerifiedProcess() throws {
+        final class Bar: EventPoster {
+            var value = "old.example"
+            var targets: [PostTarget] = []
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                targets.append(target)
+                if let text = e.text { value = text }
+            }
+        }
+        let bar = Bar()
+        let ex = Executor(mode: .background, poster: bar)
+        var field = Executor.AXTextField(readValue: { bar.value }, isSettable: { _ in true }, set: { _, _ in
+            Issue.record("an AX value write leaves the browser unaware of the edit")
+            return false
+        })
+        var selected: NSRange?
+        field.setRange = { selected = $0; return true }
+        field.readRange = { selected }
+        _ = ex.selectAll(field: field, pid: 42, planned: [], keysOnly: true) { _ in true }
+        let selection = try #require(ex.selectedAll)
+        let out = ex.replaceSelection(selection, text: "new.example", pid: 42, requested: nil, planned: [])
+        #expect(out.ok && out.via == "pid-events" && bar.value == "new.example")
+        #expect(bar.targets == [.process(42)])
+    }
+
+    @Test func lostAddressFocusStopsBeforeASecondChunkOrReturn() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        let field = Executor.AXTextField(readValue: { "" }, isSettable: { _ in false }, set: { _, _ in false },
+                                         isFocused: { poster.log.isEmpty })
+        let plan = [OSEvent(.unicode, text: "first"), OSEvent(.unicode, text: "second"),
+                    OSEvent(.keyDown, key: "return"), OSEvent(.keyUp, key: "return")]
+        let out = ex.backgroundTypeFallback("firstsecond\n", planned: plan, pid: 42, field: field, beforeKey: field.isFocused)
+        #expect(!out.ok && out.error == "stale_target" && out.via == "pid-events")
+        #expect(poster.log.count == 1 && poster.log.first?.0.text == "first")
     }
 
     func frontTarget() -> (Executor, RecordingPoster) {

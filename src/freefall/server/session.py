@@ -2554,6 +2554,7 @@ class Session:
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
+        from ..brain.loop import RETURN_KEYS
         from ..open_sites import site_for
         from .dispatch import error_code
 
@@ -2633,17 +2634,16 @@ class Session:
                         ran = not failed and len(b.timings) >= len(site_lines)
                     else:
                         handoff = self.instant_fallback(t, intent, error)
-                # A scroll the client accepted can still move nothing (the
-                # point is over a part that does not scroll, or the app
-                # ignores the event): it is done only when the screen shows it.
-                moved = True
-                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    moved = await b.screen_moved()
-                # Typed text the client could not read back (public #3454): done
-                # only when the screen shows a change, as for a scroll.
-                unverified = ran and not b.cfg.dry_run and any(m.extra.get("unverified") for m in b.timings)
-                if unverified:
-                    moved = await b.screen_moved()
+                # Instant commands skip the planner's observation loop. A browser
+                # can acknowledge a press and do nothing. Observe once, never replay.
+                verify = ran and not b.cfg.dry_run
+                unverified = verify and any(m.extra.get("unverified") for m in b.timings)
+                returned = verify and intent.kind == "press" and not RETURN_KEYS.isdisjoint(intent.keys)
+                observe_input = returned or (verify and bool(b.timings[-1].extra.get("browser_click")))
+                check = observe_input or unverified or (verify and intent.kind in ("scroll", "repeat"))
+                moved = await b.screen_moved() if check else True
+                if observe_input and moved is not None:
+                    await b.report(b.timings[-1], effect="changed" if moved else "unchanged")
                 if ran and opens_app and site is None:
                     # Done only when a fresh frontmost report shows the app.
                     opened = b._opened or intent.text
@@ -2680,10 +2680,11 @@ class Session:
             elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = (self.TYPE_NOT_SEEN if unverified else self.SCROLL_NOT_SEEN)[status]
-                self.tasks.note(why, t.id)
-                log(f"task {t.id} stopped: {why}")
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                if not observe_input:
+                    why = (self.TYPE_NOT_SEEN if unverified else self.SCROLL_NOT_SEEN)[status]
+                    self.tasks.note(why, t.id)
+                    log(f"task {t.id} stopped: {why}")
+                    await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
                 self.stopped.add(t.id)
                 why = (

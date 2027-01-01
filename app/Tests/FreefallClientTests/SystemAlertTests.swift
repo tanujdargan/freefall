@@ -18,6 +18,11 @@ import Testing
         e.systemAlerts = { alerts }
         e.typesIntoSecureField = { false }
         e.pointerLocation = { (150, 150) }
+        e.frontmostPID = { 1_500_000 }
+        e.readFocus = { _ in .element(FocusedInput(role: "AXTextField", editable: true)) }
+        e.menuTakesKeys = { _ in false }
+        e.openMenuItemAt = { _ in nil }
+        e.ownWindowAt = { _ in false }
         return (e, poster)
     }
 

@@ -555,6 +555,7 @@ public final class ClientSession {
         }
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
+        executor.browserAccessibility.close()
         if capturer != nil { SecureFieldMask.restoreManualAccessibility() }
         tap?.stop()
         stateTimer?.invalidate()
@@ -1626,6 +1627,7 @@ public final class ClientSession {
         readingElements = true
         let target = config.targetApp
         let screenAppLookup = screenTableApp
+        let browserAccess = config.mode == .background ? executor.browserAccessibility : nil
         let hides = sourceHidden  // read with the table, off the main thread (window list, AX)
         // Whole screen: the covered elements of the task's target app are
         // listed (marked), those of any other app are not read out at all.
@@ -1646,6 +1648,9 @@ public final class ClientSession {
                                   opened: opened)
             } ?? false)
             let app = target == nil ? screenApp.flatMap { hides($0) ? nil : $0 } : AXSearch.app(target: target, bound: bound)
+            // Chromium debounces this request for two seconds. Start it
+            // alongside the first table read, before the first command.
+            if let app { browserAccess?.prepare(pid: app.processIdentifier, bundleID: app.bundleIdentifier) }
             var keep: ((ElementSnapshot, AXElementInfo) -> Bool)?
             var isCovered: ((ElementSnapshot, AXElementInfo) -> Bool)?
             if target == nil, let pid = app?.processIdentifier {
@@ -2480,6 +2485,67 @@ public final class ClientSession {
             releaseBox(cmd, ticket: ticket)
             return
         }
+        if backend.mode == .background, config.captureEnabled, let target = browserClickTarget(cmd, command, mapping: mapping) {
+            // Resolve the app off the main thread. Never hold the input queue
+            // (and Stop) while waiting, and never replay a dispatched action.
+            hitWork.async { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                let app = target()
+                let warm = app.flatMap {
+                    backend.browserAccessibility.prepare(pid: $0.processIdentifier, bundleID: $0.bundleIdentifier)
+                }
+                self.hitWork.asyncAfter(deadline: .now() + (warm?.remaining ?? 0)) { [weak self] in
+                    guard let self, self.generation == ticket else { return }
+                    let stale = warm.map {
+                        target()?.processIdentifier != $0.process.pid ||
+                            !ProcessIdentity.stillBound($0.process, current: ProcessIdentity.of($0.process.pid))
+                    } ?? false
+                    DispatchQueue.main.async {
+                        guard self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
+                        if stale {
+                            self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                            return
+                        }
+                        self.dispatchChecked(cmd, command, backend: backend, mapping: mapping, ticket: ticket)
+                    }
+                }
+            }
+            return
+        }
+        dispatchChecked(cmd, command, backend: backend, mapping: mapping, ticket: ticket)
+    }
+
+    /// Resolve only the app for this click. The actual hit test and all
+    /// stale frame / element checks still run after the browser is ready.
+    private func browserClickTarget(_ cmd: WireCommand, _ command: Command, mapping: Mapping?) -> (() -> NSRunningApplication?)? {
+        let pid: () -> pid_t?
+        switch command {
+        case .pressElement(let n):
+            guard let ref = cmd.element, n == ref.n, let entry = tables.lookup(table: ref.table, n: n) else { return nil }
+            let expected = entry.snapshot.pid
+            pid = { expected }
+        case .click(let x, let y, .left, 1):
+            guard let mapping else { return nil }
+            let p = mapping.toGlobal(Double(x), Double(y))
+            let point = CGPoint(x: p.x, y: p.y)
+            pid = { [ownPID] in Apps.pidAt(point, excluding: [ownPID]) }
+        default: return nil
+        }
+        if let target = config.targetApp {
+            let bound = capturer?.bound
+            if config.isPrivate && bound == nil { return nil }
+            return { AXSearch.app(target: target, bound: bound) }
+        }
+        let hides = sourceHidden
+        return {
+            guard let id = pid(), let app = NSRunningApplication(processIdentifier: id),
+                  let bundle = app.bundleIdentifier, SecureFieldMask.chromiumBrowsers.contains(bundle), !hides(app)
+            else { return nil }
+            return app
+        }
+    }
+
+    private func dispatchChecked(_ cmd: WireCommand, _ command: Command, backend: Executor, mapping: Mapping?, ticket: UUID) {
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -3010,18 +3076,27 @@ public final class ClientSession {
         }
     }
 
-    /// Release held keys and buttons if the process dies with them down.
+    /// Run cleanup on the main queue. A raw signal handler can interrupt
+    /// the very lock needed to restore the browser or release held input.
     func installCrashRelease() {
         ClientSession.current = self
-        atexit { ClientSession.current?.executor.releaseAll() }
-        for sig in [SIGINT, SIGTERM, SIGHUP] {
-            signal(sig) { s in
-                ClientSession.current?.executor.releaseAll()
-                signal(s, SIG_DFL)
-                raise(s)
-            }
-        }
+        _ = Self.terminationSources
     }
+
+    private static let terminationSources: [DispatchSourceSignal] = {
+        atexit { ClientSession.current?.executor.releaseAll() }
+        return [SIGINT, SIGTERM, SIGHUP].map { sig in
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            signal(sig, SIG_IGN)
+            source.setEventHandler {
+                ClientSession.current?.close()
+                signal(sig, SIG_DFL)
+                raise(sig)
+            }
+            source.resume()
+            return source
+        }
+    }()
 
     nonisolated(unsafe) static weak var current: ClientSession?
 }

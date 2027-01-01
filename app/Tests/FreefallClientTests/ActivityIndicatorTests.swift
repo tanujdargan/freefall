@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Testing
 
@@ -73,6 +74,21 @@ import Testing
         #expect(hits(asking: false, yielding: false) == [stop.insetBy(dx: -2, dy: -2)])
         #expect(hits(asking: false, yielding: true).isEmpty)
         #expect(hits(asking: true, yielding: true) == [pill.insetBy(dx: -2, dy: -2)])
+    }
+
+    @MainActor @Test func hostedPanelYieldsTheKeyboardBeforeSendingTheConfirmation() {
+        guard let screen = NSScreen.main else { return }
+        let model = BuddyModel(hosted: true)
+        let panel = OverlayPanel(screen: screen, displayID: CGMainDisplayID(), model: model)
+        defer { panel.close() }
+        #expect(!panel.canBecomeKey)
+        model.requestConfirm(id: "1", summary: "Continue", countdown: 10)
+        #expect(panel.canBecomeKey)
+        var keyAllowedWhenSent: Bool?
+        model.onConfirm = { _, _ in keyAllowedWhenSent = panel.canBecomeKey }
+        model.answerConfirm(false)
+        #expect(keyAllowedWhenSent == false)
+        #expect(!panel.isVisible)
     }
 
     @Test func capsuleOnlyTakesClicksOnItsStopButton() {

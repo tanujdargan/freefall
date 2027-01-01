@@ -55,6 +55,7 @@ from typing import Any
 
 from ..commands import SHOW_VERBS, element_names
 from ..decide.base import Question
+from ..instant import POSITIONS
 from ..named_press import AD_MARK
 from ..safety.gate import has_line_break
 from . import table_proof
@@ -148,10 +149,6 @@ def _strip_glue(text: str) -> str:
 # Keys a part may name; a part that names only keys shows nothing on screen.
 KEY_NAMES = frozenset(
     "return enter tab escape esc space delete backspace cmd command ctrl control alt option shift fn key keys".split()
-)
-# Words that place a control rather than name it ("open the second result").
-POSITIONS = frozenset(
-    "first second third fourth fifth sixth seventh eighth ninth tenth last next previous top bottom".split()
 )
 
 

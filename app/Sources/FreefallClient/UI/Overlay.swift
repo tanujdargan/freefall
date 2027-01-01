@@ -9,8 +9,10 @@ import SwiftUI
 /// user lets the model see Freefall.
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
+    private var keyboardAllowed = true
+    private var confirmation: AnyCancellable?
 
-    init(screen: NSScreen, displayID: CGDirectDisplayID) {
+    init(screen: NSScreen, displayID: CGDirectDisplayID, model: BuddyModel) {
         self.displayID = displayID
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
@@ -24,6 +26,18 @@ final class OverlayPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         sharingType = .none
         setFrame(screen.frame, display: false)
+        if model.hosted {
+            confirmation = model.$confirm.map { $0 != nil }.removeDuplicates().sink { [weak self] asking in
+                guard let self else { return }
+                keyboardAllowed = asking
+                // A nonactivating panel can still hold the keyboard after Allow.
+                // Give it back before the confirmation reply starts the action.
+                if !asking && isKeyWindow && isVisible {
+                    orderOut(nil)
+                    orderFrontRegardless()
+                }
+            }
+        }
     }
     /// Drive mode lets clicks through this window only while it ignores mouse events.
     override var ignoresMouseEvents: Bool {
@@ -32,7 +46,7 @@ final class OverlayPanel: NSPanel {
             OwnWindows.setKind(windowNumber, "overlay")
         }
     }
-    override var canBecomeKey: Bool { true }  // Esc on the confirmation pill
+    override var canBecomeKey: Bool { keyboardAllowed }  // Esc on the confirmation pill
     override var canBecomeMain: Bool { false }
 
     /// Input Freefall posted itself never reaches the pill: the agent cannot
@@ -415,7 +429,7 @@ public final class OverlayController {
         screenFrames = screens
         panels = zip(all, ids).enumerated().map { i, pair in
             let (screen, id) = pair
-            let p = OverlayPanel(screen: screen, displayID: id)
+            let p = OverlayPanel(screen: screen, displayID: id, model: model)
             let b = CGDisplayBounds(id)
             let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size, screens: screens, index: i))
             p.contentView = host

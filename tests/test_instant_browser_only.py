@@ -91,12 +91,23 @@ def test_open_a_browser_control_stays_with_the_screen_planner():
     assert instant.match("Open the bookmarks bar.", app="Safari") is None
     assert instant.match("open my project tab", app="Chrome") is None
     assert instant.match("switch to bookmarks", app="Firefox") is None
+    assert instant.match("Open the documentation link.", app="Brave Browser") is None
+
+
+def test_relative_links_and_results_need_the_screen_even_before_a_front_app_report():
+    assert instant.match("Open the first link.") is None
+    assert instant.match("Open result number two", app="Reader") is None
+    assert instant.match("Open 2nd result") is None
 
 
 def test_explicit_application_names_still_open_instantly_from_a_browser():
     assert instant.match("Open the Bookmarks app.", app="Safari") == instant.Intent(
         "open", text="Bookmarks", local=True
     )
+    assert instant.match("Open my Results folder", app="Brave Browser") == instant.Intent(
+        "open", text="Results", local=True
+    )
+    assert instant.match("Open Phone Link", app="Explorer") == instant.Intent("open", text="Phone Link")
 
 
 @pytest.mark.parametrize("front", ["Xcode", "Mail", "Visual Studio Code"])

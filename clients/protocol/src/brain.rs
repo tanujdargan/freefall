@@ -628,6 +628,8 @@ pub struct ClockReport {
     pub app: Option<f64>,
     #[serde(default)]
     pub fb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

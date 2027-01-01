@@ -372,6 +372,8 @@ def test_a_key_name_stays_a_key_press(monkeypatch, text):
             c = data["cmds"][0]
             assert c["line"] == text and "element" not in c
             await ack(ws, c)
+            if text == "press return":
+                await ws.send(frame(seq=18, color="black"))
             await until(ws, "task.updated", state="done")
             await asyncio.wait_for(s.job, 1)
             assert s.windows_asked == []

@@ -18,7 +18,7 @@ import pytest
 
 from brain_host import as_brain_host
 from test_drive_ask import ASKS, Wire, ack, consent, moves, planner, started
-from test_server import client, send
+from test_server import client, frame, send
 
 from freefall import instant
 from freefall.server import dispatch
@@ -252,6 +252,45 @@ def no_effect_task(monkeypatch, turns, via):
                     await ack(ws, event["data"]["cmds"][0], observed=dict(via=via))
 
     return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text, changed",
+    [("press Return", False), ("press Return", True), ("press Return", None), ("click", False), ("click", True)],
+)
+def test_instant_input_reports_the_observation_without_retrying(monkeypatch, text, changed):
+    as_brain_host(monkeypatch, "macos")
+    click = text == "click"
+    observed = dict(via="ax-press", browser_click="true") if click else dict(via="ax-confirm")
+    display = dict(id=7, origin=[0, 0], width_pt=128, height_pt=96)
+
+    async def run():
+        async with client("background", platform="macos", decider="fake", displays=[display]) as (ws, s):
+            s.cfg.app_response_timeout_s = 0.15
+            w = Wire(ws)
+            await consent(ws)
+            await send(ws, "input.text.append", text=text, pointer=dict(x=32, y=31))
+            c = await w.command()
+            assert c["line"] == ("click 32 31" if click else "press return")
+            await ack(ws, c, observed=observed)
+            if changed:
+                await moves(ws)
+            elif changed is False:
+                await ws.send(frame(seq=18))
+            terminal = await w.read(
+                lambda e: e["type"] == "task.updated" and e["data"].get("state") in ("done", "stopped"),
+                "end of instant input",
+            )
+            assert w.commands() == [c]
+            effects = [
+                (f["data"]["cmd_id"], f["data"]["effect"])
+                for f in w.frames
+                if f["type"] == "clock.report" and "effect" in f["data"]
+            ]
+            assert effects == ([] if changed is None else [(c["cmd_id"], "changed" if changed else "unchanged")])
+            assert terminal["data"]["state"] == ("done" if changed else "stopped")
+
+    asyncio.run(run())
 
 
 @pytest.mark.usefixtures("unnamed_points_run")

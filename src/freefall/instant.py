@@ -101,6 +101,12 @@ _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 # In a browser these name parts of the current window. A local application
 # launch would skip the screen entirely (and fail outright in Background).
 _BROWSER_CONTROLS = frozenset("bookmark bookmarks toolbar sidebar tab tabs menu history favorites".split())
+# A reference into the current document can arrive before a front-app report.
+# Preserve unqualified application names like "Phone Link" outside a browser.
+_PAGE_ITEMS = frozenset("link links hyperlink hyperlinks result results".split())
+POSITIONS = frozenset(
+    "first second third fourth fifth sixth seventh eighth ninth tenth last next previous top bottom".split()
+)
 # Folder names the client resolves itself (OpenTarget.folders): "applications
 # folder" means /Applications there, not ~/Applications.
 _CLIENT_FOLDERS = frozenset(
@@ -272,9 +278,21 @@ def _open_target(rest: str, app: str | None) -> tuple[str, bool, bool] | None:
         or _ARTICLE.match(name)
         or _TASKY.search(name)
         or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
-        or (not app_n and not folder_n and is_browser(app) and not _BROWSER_CONTROLS.isdisjoint(name.lower().split()))
     ):
         return None
+    if not app_n and not folder_n:
+        words = name.lower().split()
+        browser = is_browser(app)
+        if browser and not _BROWSER_CONTROLS.isdisjoint(words):
+            return None
+        if not _PAGE_ITEMS.isdisjoint(words) and (
+            browser
+            or words[0] in _PAGE_ITEMS
+            or rest.split(maxsplit=1)[0].lower() == "the"
+            or words[0] in POSITIONS
+            or re.fullmatch(r"\d+(?:st|nd|rd|th)?", words[0])
+        ):
+            return None
     return name, app_n > 0, folder_n > 0
 
 

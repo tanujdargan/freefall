@@ -19,6 +19,95 @@ import Testing
         var webFlags: [Bool] = []
     }
 
+    @Test func repeatedReadsAndClicksMakeOneBalancedBrowserRequest() {
+        let id = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        var writes: [Bool] = []
+        let browser = BrowserAccessibility(current: { _ in id }, flag: { _ in
+            .init(read: { writes.last ?? false }, write: { writes.append($0) })
+        })
+        browser.prepare(pid: id.pid, bundleID: "com.brave.Browser")
+        browser.prepare(pid: id.pid, bundleID: "com.brave.Browser")
+        #expect(writes == [true])
+        browser.close()
+        browser.close()
+        browser.prepare(pid: id.pid, bundleID: "com.brave.Browser")
+        #expect(writes == [true, false])
+    }
+
+    @Test func leavesExistingOrUnreadableSettingsAndOtherAppsAlone() {
+        var writes: [Bool] = []
+        let browser = BrowserAccessibility(current: { .init(pid: $0, startSec: 1, startUsec: 0) }, flag: { pid in
+            .init(read: { pid == 1 ? true : pid == 2 ? nil : false }, write: { writes.append($0) })
+        })
+        browser.prepare(pid: 1, bundleID: "com.brave.Browser")
+        browser.prepare(pid: 2, bundleID: "com.brave.Browser")
+        browser.prepare(pid: 3, bundleID: "example.Other")
+        browser.close()
+        #expect(writes.isEmpty)
+    }
+
+    @Test func anEarlyClickWaitsOnlyForTheRemainingBrowserStartup() throws {
+        let id = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        var now = 5.0
+        var on = false
+        let browser = BrowserAccessibility(current: { _ in id }, flag: { _ in
+            .init(read: { on }, write: { on = $0 })
+        }, uptime: { now })
+        let start = try #require(browser.prepare(pid: id.pid, bundleID: "com.brave.Browser"))
+        now += 1
+        let next = try #require(browser.prepare(pid: id.pid, bundleID: "com.brave.Browser"))
+        #expect(next.process == id)
+        #expect(abs(next.remaining - (start.remaining - 1)) < 0.001)
+        now += start.remaining
+        #expect(browser.prepare(pid: id.pid, bundleID: "com.brave.Browser") == nil)
+    }
+
+    @Test func closingLeavesAReplacementBrowserProcessAlone() {
+        var id = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        var writes: [Bool] = []
+        let browser = BrowserAccessibility(current: { _ in id }, flag: { _ in
+            .init(read: { writes.last ?? false }, write: { writes.append($0) })
+        })
+        browser.prepare(pid: id.pid, bundleID: "com.brave.Browser")
+        id.startSec += 1
+        browser.close()
+        #expect(writes == [true])
+    }
+
+    @Test func aSelectOnlyComboIsPressedOnceAndCheckedWithoutMovingTheMouse() throws {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        let node = AXNode.application(pid: 1_500_000)
+        ex.bundleIDOf = { _ in "com.google.Chrome" }
+        ex.inWebPage = { _ in true }
+        ex.editableInPage = { _ in false }
+        ex.webMenuWait = 0
+        var presses = 0
+        ex.pressMenuItem = { _ in presses += 1; return true }
+        ex.webMenuOpen = { _ in presses > 0 }
+        let opened = try #require(ex.backgroundPicker(node, role: "AXComboBox", cursor: .zero))
+        #expect(opened.ok && opened.via == "ax-press" && opened.observed["browser_click"] == "true")
+        #expect(opened.observed["menu"] == "opened" && opened.observed["unverified"] == nil)
+        #expect(presses == 1 && poster.log.isEmpty)
+        ex.webMenuOpen = { _ in false }
+        let missed = try #require(ex.backgroundPicker(node, role: "AXComboBox", cursor: .zero))
+        #expect(missed.observed["menu"] == "not_opened" && missed.observed["unverified"] == "true")
+        #expect(presses == 2 && poster.log.isEmpty)
+    }
+
+    @Test func aComboPressNeverReplacesTypingOrEscapesTheFocusOnlyPath() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        let node = AXNode.application(pid: 1_500_000)
+        ex.pressMenuItem = { _ in Issue.record("unexpected press"); return false }
+        ex.inWebPage = { _ in true }
+        ex.editableInPage = { _ in true }
+        #expect(ex.backgroundPicker(node, role: "AXComboBox", cursor: nil) == nil)
+        ex.editableInPage = { _ in false }
+        #expect(ex.backgroundPicker(node, role: "AXComboBox", cursor: nil, axOnly: true)?.ok == false)
+        ex.inWebPage = { _ in false }
+        #expect(ex.backgroundPicker(node, role: "AXComboBox", cursor: nil) == nil)
+    }
+
     func executor(web: Bool, calls: Calls, answerAfter: Int? = nil, inPage: Bool = true) -> (Executor, RecordingPoster) {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, poster: poster)
