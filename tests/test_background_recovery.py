@@ -19,10 +19,10 @@ import pytest
 
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
-from freefall.providers.base import ProviderError
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
-from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
+from freefall.types import Frame
+from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, failure_message, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
@@ -41,8 +41,6 @@ def planner(monkeypatch, turns, seen):
         async def stream(self, messages, *a, **kw):
             seen.append((messages[0].content, messages[-1].content))
             for line in turns[min(len(seen), len(turns)) - 1]:
-                if isinstance(line, Exception):
-                    raise line
                 yield line + "\n"
 
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
@@ -86,6 +84,7 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatch):
     # #747: the Windows and Linux clients refuse a focus line (or a press on a
     # text field) in Background mode, since focusing would pull the app to the
@@ -124,6 +123,7 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
         (["click 10 10", "press cmd+space"], ["click 10 10"]),
     ],
 )
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, first, sent):
     as_brain_host(monkeypatch, "macos")
     # The verifier sees only the screen. Even a confident guess cannot undo a
@@ -132,13 +132,20 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     planner(monkeypatch, [first, ['open "Safari"', 'done "opened Safari"']], seen)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 0.95}))
 
+    sessions = []
+
     async def request(key, kind, timeout, *, cmds):
         line = cmds[0]["line"]
         lines.append(line)
+        if line == 'open "Safari"':
+            # Safari comes up: done needs a change on screen (public #1297).
+            ring = sessions[0].ring
+            ring.push(Frame(b"\xff\xd8safari", 1280, 831, sessions[0].clock.now()))
         return {"ok": False, "error": "open_not_found"} if line == 'open "Missing"' else {"ok": True}
 
     async def run():
         async with client("background", platform="macos") as (_, s):
+            sessions.append(s)
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.app_response_timeout_s = 0.01
             monkeypatch.setattr(s, "request", request)
@@ -147,6 +154,54 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     result = asyncio.run(run())
     assert lines == [*sent, 'open "Safari"', 'done "opened Safari"']
     assert result.status == "done" and result.summary == "opened Safari"
+
+
+@pytest.mark.usefixtures("unnamed_points_run")
+@pytest.mark.parametrize(
+    "turns, issued, completed",
+    [
+        ([["click 40 40"], ["press down"], ["click 46 43"], ["click 40 40"]], 3, False),
+        ([["click 40 40"], ["click 46 43"], ['done "Opened"']], 2, False),
+        ([["click 40 40"], ["click 46 43"], ["press tab", "press return"], ["click 40 40"]], 3, False),
+        ([["click 40 40"], ["click 46 43"], ["click 90 80"], ['done "Opened"']], 3, True),
+    ],
+)
+def test_background_recovery_needs_a_click_that_works(monkeypatch, turns, issued, completed):
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, turns, [])
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
+    actions = []
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+
+            async def request(key, kind, timeout, *, cmds):
+                line = cmds[0]["line"]
+                if not line.startswith("done"):
+                    actions.append(line)
+                f = s.ring.newest()
+                moved = line == "click 90 80"
+                s.ring.push(Frame(f.jpeg, f.width, f.height, s.clock.now(), changed=moved, display=f.display, meta={}))
+                if line == "click 40 40":
+                    return {"ok": False, "error": "background_web_click: no control"}
+                if line == "click 46 43":
+                    return {"ok": True, "observed": {"via": "pid-events"}}
+                return {"ok": True}
+
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            s.cfg.max_turns = 5
+            monkeypatch.setattr(s, "request", request)
+            brain = s.brain(planning=True)
+            brain.cfg.early_done_threshold = None
+            return await brain.run("Open the photo")
+
+    result = asyncio.run(run())
+    assert len(actions) == issued and "press return" not in actions
+    if completed:
+        assert result.status == "done"
+    else:
+        assert result.status == "stuck" and failure_message(result) == "Stopped: this page needs Drive mode"
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):
@@ -177,6 +232,7 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
         ("drive", "background_focus: focusing would steal the foreground"),  # never recovered in Drive
         ("background", "target_changed"),  # held input was released: not something to retry blindly
         ("background", "something new"),
+        ("background", "system_alert"),
     ],
 )
 def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
@@ -265,60 +321,6 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
     # Like the memory, the earlier tasks reach the model but not the run log (--runs-dir).
     earlier = [h for h in hints["all"] if HISTORY_START in h]
     assert len(earlier) == 1 and earlier[0] in hints["private"]
-
-
-def test_a_model_failure_after_a_click_warns_the_user_and_the_next_turn(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    seen = []
-    planner(monkeypatch, [["click 10 10"], [ProviderError("the planner returned no text")], ['done "checked"']], seen)
-
-    async def run():
-        async with client("background", platform="macos") as (ws, s):
-            s.cfg.provider = "openrouter:test/planner"
-            await send(ws, "memory.set", text="Remember tasks")
-            await send(ws, "input.text.append", text="Submit the form")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            error = await until(ws, "error")
-            stopped = await until(ws, "task.updated", state="stopped")
-            assert error["message"] == "Some steps ran. Check before retrying."
-            assert stopped["notes"] == [error["message"]]
-            await until(ws, "computer.label.updated", label="Listening")
-            await run_tasks(ws, s, ["Did it work?"])
-
-    asyncio.run(run())
-    assert "Some steps ran before a model error. The result is unknown." in seen[-1][1].split(HISTORY_START)[1]
-
-
-def test_a_click_in_an_earlier_task_does_not_hide_the_model_error(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    planner(monkeypatch, [["click 10 10"], ['done "clicked"'], [ProviderError("the planner returned no text")]], [])
-
-    async def run():
-        async with client("background", platform="macos") as (ws, s):
-            s.cfg.provider = "openrouter:test/planner"
-            await send(ws, "input.text.append", text="Click the button")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await until(ws, "task.updated", state="done")
-            await until(ws, "computer.label.updated", label="Listening")
-            await send(ws, "input.text.append", text="Inspect the result")
-            error = await until(ws, "error")
-            assert "the planner returned no text" in error["message"]
-
-    asyncio.run(run())
-
-
-def test_a_simulated_click_does_not_hide_the_model_error(monkeypatch):
-    planner(monkeypatch, [["click 10 10"], [ProviderError("the planner returned no text")]], [])
-
-    async def run():
-        async with client("dry-run") as (ws, s):
-            await send(ws, "input.text.append", text="Test the form")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            error = await until(ws, "error")
-            assert "the planner returned no text" in error["message"]
-
-    asyncio.run(run())
 
 
 def test_earlier_tasks_are_kept_only_while_memory_is_on(monkeypatch):

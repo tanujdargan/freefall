@@ -18,6 +18,8 @@ from ..providers.gemini_live import (
     LiveSessionConfig,
     ProviderError,
 )
+from ..providers.gemini import stream_error_text
+from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
@@ -83,6 +85,7 @@ class GeminiLiveBackend:
         )
         self.session: GeminiLiveSession | None = None
         self.frames_sent = 0
+        self._paused = False
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self.session = GeminiLiveSession(
@@ -106,11 +109,30 @@ class GeminiLiveBackend:
             return 0.0
         return s._clock() - s.last_send_at
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    async def set_paused(self, paused: bool) -> None:
+        """Pause or resume media egress; flush server VAD with audioStreamEnd on pause."""
+        want = bool(paused)
+        was = self._paused
+        self._paused = want
+        if want and not was and self.session is not None:
+            try:
+                await self.session.send_audio_end()
+            except Exception:
+                pass
+
     async def send_audio(self, pcm: bytes, rate: int) -> None:
+        if self._paused:
+            return
         chunk = resample_pcm16(pcm, rate, self.audio_rate)
         await self.session.send_audio(chunk, sample_rate=self.audio_rate)
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        if self._paused:
+            return False
         ok = await self.session.send_frame(frame, wait=False)
         if ok:
             self.frames_sent += 1
@@ -144,7 +166,7 @@ class GeminiLiveBackend:
                 return
             if "error" in msg:
                 err = msg["error"]
-                yield LiveEvent("error", text=str(err.get("status") or err.get("code") or "error"))
+                yield LiveEvent("error", text=redact(stream_error_text(err), (self._key,)))
                 continue
             call = msg.get("toolCall")
             if isinstance(call, dict):

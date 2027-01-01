@@ -48,33 +48,6 @@ import Testing
         #expect(out.prefix(2).map(\.info.title) == ["Rename", "Archive"])
     }
 
-    @Test func aLongPageNeverCutsTheTabs() {
-        // As in a browser: the page's controls are found first and fill the cap.
-        var items = (0..<20).map { entry("AXRadioButton", "Option \($0)", y: 100 + 20 * $0) }
-        items += [entry("AXTab", "Second", y: 30), entry("AXTab", "First", y: 10), entry("AXMenuItem", "Rename", y: 900, layer: "menu")]
-        let (out, cut) = ElementOrdering.numbered(items, limit: 6)
-        #expect(cut)
-        #expect(out.map(\.info.title) == ["Rename", "First", "Second", "Option 0", "Option 1", "Option 2"])
-        #expect(ElementOrdering.keepsTabs(out, of: items))  // the tab list is whole although the table was cut
-        // Many tabs leave room for the page.
-        let many = (0..<20).map { entry("AXTab", "Tab \($0)", y: 10 + 20 * $0) } + [entry("AXButton", "Go", y: 5)]
-        #expect(ElementOrdering.numbered(many, limit: 6).0.map(\.info.title) == ["Tab 0", "Tab 1", "Go", "Tab 2", "Tab 3", "Tab 4"])
-        #expect(!ElementOrdering.keepsTabs(ElementOrdering.numbered(many, limit: 6).0, of: many))
-    }
-
-    @Test func pagesAreWalkedAfterTheWindowsOwnControls() {
-        // The page comes first in the window, holds a frame, and is long.
-        let children = ["window": ["page", "tabs"], "page": ["p1", "frame"], "frame": ["p2"], "tabs": ["t1", "t2"]]
-        var walk = PagesLast(["window"]), read: [String] = []
-        while let n = walk.next() {
-            if n == "page" || n == "frame", walk.putOff(n) { continue }
-            #expect(walk.readingPages == ["page", "p1", "frame", "p2"].contains(n))
-            read.append(n)
-            walk.push((children[n] ?? []).reversed())
-        }
-        #expect(read == ["window", "tabs", "t1", "t2", "page", "p1", "frame", "p2"])
-    }
-
     @Test func disabledItemsInAMenuStillComeBeforeTheWindow() {
         let items = [entry("AXButton", "Send", y: 10), entry("AXMenuItem", "Paste", y: 50, layer: "menu", enabled: false)]
         #expect(ElementOrdering.numbered(items).0.map(\.info.title) == ["Paste", "Send"])

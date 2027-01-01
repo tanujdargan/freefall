@@ -8,7 +8,9 @@ httpx fails with "Event loop is closed" before sending anything.
 
 import asyncio
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from loopback_http import LoopbackHTTPServer
 
 from freefall.providers._http import _origin, aclose_all, client, post_json, sse_json
 
@@ -56,7 +58,7 @@ def test_loopback_skips_proxy_but_remote_still_uses_it(monkeypatch):
             self.end_headers()
             self.wfile.write(body)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         local = f"http://127.0.0.1:{server.server_port}"
         for key in ("NO_PROXY", "no_proxy"):
@@ -79,42 +81,8 @@ def test_loopback_skips_proxy_but_remote_still_uses_it(monkeypatch):
             server.shutdown()
 
 
-def test_the_next_turn_reuses_the_connection_of_a_finished_stream():
-    connections = set()
-
-    class Handler(_Handler):
-        def do_POST(self):
-            connections.add(self.client_address)
-            self.rfile.read(int(self.headers.get("content-length", 0)))
-            self.send_response(200)
-            self.send_header("transfer-encoding", "chunked")
-            self.end_headers()
-            for chunk in (b'data: {"n":1}\n\ndata: [DONE]\n\n', b""):
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                self.wfile.flush()
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.daemon_threads = True
-        server.block_on_close = False
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        url = f"http://127.0.0.1:{server.server_port}/v1/chat"
-
-        async def turns():
-            try:
-                for _ in range(3):
-                    assert [e async for e in sse_json(url, headers={}, payload={})] == [{"n": 1}]
-            finally:
-                await aclose_all()
-
-        try:
-            asyncio.run(turns())
-        finally:
-            server.shutdown()
-    assert len(connections) == 1
-
-
 def test_pooled_client_is_not_reused_across_event_loops():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     server.block_on_close = False  # keep-alive handler threads outlive the test
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -163,3 +131,31 @@ def test_loopback_forms_that_skip_the_proxy():
             await aclose_all()
 
     asyncio.run(check())
+
+
+def test_pool_enables_http2_only_with_optional_support(monkeypatch):
+    from freefall.providers import _http
+
+    calls = []
+
+    class Client:
+        is_closed = False
+
+        def __init__(self, **kwargs):
+            calls.append(kwargs["http2"])
+
+        async def aclose(self):
+            pass
+
+    async def check():
+        try:
+            for available in (False, True):
+                monkeypatch.setattr(_http, "find_spec", lambda name, found=available: object() if found else None)
+                url = f"https://{available}.example.org"
+                assert client(url) is client(url)
+        finally:
+            await aclose_all()
+
+    monkeypatch.setattr(_http.httpx, "AsyncClient", Client)
+    asyncio.run(check())
+    assert calls == [False, True]

@@ -19,6 +19,11 @@ public final class SessionClock: @unchecked Sendable {
     public func at(uptimeNanos: UInt64) -> Double? {
         uptimeNanos >= start ? Double(uptimeNanos - start) / 1e9 : nil
     }
+    /// An instant on this clock as uptime nanoseconds (DispatchTime's), rounded down.
+    public func uptimeNanos(at t: Double) -> UInt64 {
+        guard t.isFinite, t > 0 else { return start }
+        return start &+ UInt64((t * 1e9).rounded(.down))
+    }
 }
 
 /// Esc twice within `window` seconds stops everything. Pure logic.
@@ -207,42 +212,9 @@ public struct FrameHistory: Sendable {
         public var seq: UInt32
         public var ts: Double
         public var changedRect: [Int]?
-        public var grid: LumaGrid?
-    }
-
-    /// A coarse brightness sample of one frame, row by row (`FrameGate`).
-    public struct LumaGrid: Equatable, Sendable {
-        public var cells: [UInt8]
-        public var cols: Int
-        public var width: Int
-        public var height: Int
-
-        public init(cells: [UInt8], cols: Int, width: Int, height: Int) {
-            self.cells = cells
-            self.cols = cols
-            self.width = width
-            self.height = height
-        }
-
-        /// Whether the picture within `radius` px of a point differs between
-        /// two frames; nil when they cannot be compared. A change one sample
-        /// wide is a blinking text caret, not a different target.
-        func differs(from other: LumaGrid, x: Int, y: Int, radius: Int, threshold: Int = 6) -> Bool? {
-            guard cols > 0, width > 0, height > 0, cells.count == other.cells.count, cols == other.cols,
-                  width == other.width, height == other.height else { return nil }
-            let rows = cells.count / cols
-            guard rows > 0 else { return nil }
-            let cs = max(0, (x - radius) * cols / width)...max(0, min(cols - 1, (x + radius) * cols / width))
-            let rs = max(0, (y - radius) * rows / height)...max(0, min(rows - 1, (y + radius) * rows / height))
-            var changed = Set<Int>()
-            for r in rs {
-                for c in cs where abs(Int(cells[r * cols + c]) - Int(other.cells[r * cols + c])) > threshold {
-                    changed.insert(c)
-                    if changed.count > 1 { return true }
-                }
-            }
-            return false
-        }
+        /// The separate areas that changed, when the capturer knows them.
+        /// `changedRect` is the box around them, and `isStale` uses only that box.
+        public var changedRects: [[Int]]?
     }
 
     public var staleMs: Double
@@ -254,8 +226,8 @@ public struct FrameHistory: Sendable {
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, grid: LumaGrid? = nil) {
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: grid))
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, changedRects: [[Int]]? = nil) {
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, changedRects: changedRects))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
@@ -263,23 +235,19 @@ public struct FrameHistory: Sendable {
 
     /// True when the command written against `seq` should be dropped. `point`
     /// is the command's target in frame pixels; when given, only changes that
-    /// touch a small box around it count: with pictures of both frames, the
-    /// two are compared there (one changed rectangle spans everything between
-    /// two distant changes, so it blamed targets that had not moved).
+    /// touch a small box around it count.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
         guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
         guard (now - base.ts) * 1000 > staleMs else { return false }
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
-        if let then = base.grid, let now = later.last?.grid,
-           let differs = now.differs(from: then, x: p.x, y: p.y, radius: radius / 2) {
-            return differs
-        }
         for e in later {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame
             guard r.count == 4 else { return true }
+            // The box around everything that changed decides, even when the
+            // separate areas inside it are far from the target.
             let hit = p.x + radius >= r[0] && p.x - radius <= r[0] + r[2] && p.y + radius >= r[1] && p.y - radius <= r[1] + r[3]
             if hit { return true }
         }

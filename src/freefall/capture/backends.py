@@ -15,11 +15,8 @@ import time
 from PIL import Image
 
 from ..types import DisplayGeometry
+from .errors import CaptureError
 from .gate import downscale, fit_size
-
-
-class CaptureError(RuntimeError):
-    pass
 
 
 def _cgimage_to_pil(cgimage) -> Image.Image:
@@ -66,6 +63,11 @@ PASSWORD_MANAGER_BUNDLE_IDS = frozenset(
         "com.apple.keychainaccess",
         "com.apple.Passwords",
         "com.apple.SecurityAgent",
+        "com.markmcguill.strongbox.mac",
+        "com.markmcguill.strongbox",
+        "com.hicknhacksoftware.MacPass",
+        "com.keepassium.mac",
+        "com.keepassium.ios",
     }
 )
 

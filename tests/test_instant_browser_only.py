@@ -87,6 +87,18 @@ def test_open_the_find_bar_is_not_opened_as_an_app(app):
     assert instant.match("open the find bar", platform="macos", app=app) is None
 
 
+def test_open_a_browser_control_stays_with_the_screen_planner():
+    assert instant.match("Open the bookmarks bar.", app="Safari") is None
+    assert instant.match("open my project tab", app="Chrome") is None
+    assert instant.match("switch to bookmarks", app="Firefox") is None
+
+
+def test_explicit_application_names_still_open_instantly_from_a_browser():
+    assert instant.match("Open the Bookmarks app.", app="Safari") == instant.Intent(
+        "open", text="Bookmarks", local=True
+    )
+
+
 @pytest.mark.parametrize("front", ["Xcode", "Mail", "Visual Studio Code"])
 def test_reload_with_xcode_mail_or_an_editor_in_front_presses_nothing(monkeypatch, front):
     """Over the wire: with the app the client reports in front not a browser,

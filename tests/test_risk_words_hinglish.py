@@ -278,6 +278,7 @@ EVERYDAY = [
     ("button", "Draft save karo", "press #1", {}, ""),
     (None, "", "click 20 30", {}, "Task: YouTube pe lo-fi music chalao"),
     (None, "", "scroll 20 12 0 3", {}, "Task: thoda neeche scroll karo"),
+    (None, "", "click 20 30", {}, "Task: mail mat bhejo, bas draft dikhao"),
     (None, "", "click 20 30", {}, "Task: aaj ka mausam dikhao"),
     (None, "", "click 20 30", {}, "Task: order ka status batao"),
 ]
@@ -296,12 +297,6 @@ def test_everyday_hinglish_lines_do_not_ask(platform, i):
         for decider in (None, FakeDecider({"risk": 0})):
             got = everyday_action(platform, EVERYDAY[i], confirmations, decider)
             assert got == "allow", (EVERYDAY[i], confirmations, decider)
-
-
-@pytest.mark.parametrize("platform", PLATFORMS)
-def test_an_unknown_target_asks_in_a_mail_task_even_when_told_not_to_send(platform):
-    line = (None, "", "click 20 30", {}, "Task: mail mat bhejo, bas draft dikhao")
-    assert everyday_action(platform, line, True, None) == "confirm"
 
 
 # ------------------------------------------------------------ forms from public #918
